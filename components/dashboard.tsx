@@ -23,7 +23,14 @@ import {
     RotateCcw,
     ChevronLeft,
     ChevronRight,
-    CalendarRange
+    CalendarRange,
+    PackagePlus,
+    Archive,
+    Check,
+    AlertTriangle,
+    Layers,
+    Warehouse,
+    Tag
 } from "lucide-react"
 import Link from "next/link"
 
@@ -59,40 +66,102 @@ function formatFriendlyMonth(monthStr: string): string {
 
 export type DateFilterType = 'all' | 'today' | 'this_week' | 'this_month' | 'last_month' | 'by_month' | 'custom'
 
-// Helper to parse product name and encoded units from Supabase
+// Helper to determine fraction multiplier of a portion (e.g. "Full Bag" -> 1.0, "1/2 Bag" -> 0.5, "1/4 Bag" -> 0.25, "1/12 Bag" -> 1/12, "2/12 bag" -> 2/12)
+export function getUnitMultiplier(unitName: string): number {
+    if (!unitName) return 1.0
+    const lower = unitName.toLowerCase().trim()
+
+    // 1. Explicit fractions like "1/12", "2/12", "1/4", "1/2", "3/4", "1/8", "1/3", etc.
+    const fractionMatch = lower.match(/(\d+)\s*\/\s*(\d+)/)
+    if (fractionMatch) {
+        const num = parseFloat(fractionMatch[1])
+        const den = parseFloat(fractionMatch[2])
+        if (den > 0) return num / den
+    }
+
+    // 2. Word-based fractions
+    if (lower.includes('half') || lower.includes('1/2')) return 0.5
+    if (lower.includes('quarter') || lower.includes('1/4')) return 0.25
+    if (lower.includes('third') || lower.includes('1/3')) return 1 / 3
+    if (lower.includes('eighth') || lower.includes('1/8')) return 0.125
+    if (lower.includes('full') || lower.includes('single') || lower.includes('whole')) return 1.0
+
+    return 1.0
+}
+
+// Helper to generate a human-readable explanation of how the cost is divided
+export function getUnitPortionLabel(unitName: string): string {
+    if (!unitName) return ''
+    const match = unitName.match(/(\d+)\s*\/\s*(\d+)/)
+    if (match) {
+        const num = parseInt(match[1], 10)
+        const den = parseInt(match[2], 10)
+        if (den > 0) {
+            if (num === 1) {
+                return `Cost ÷ ${den}`
+            } else {
+                return `Cost × ${num} ÷ ${den}`
+            }
+        }
+    }
+    const lower = unitName.toLowerCase()
+    if (lower.includes('half')) return 'Cost ÷ 2'
+    if (lower.includes('quarter')) return 'Cost ÷ 4'
+    if (lower.includes('third')) return 'Cost ÷ 3'
+    if (lower.includes('eighth')) return 'Cost ÷ 8'
+    if (lower.includes('full') || lower.includes('single') || lower.includes('whole')) return 'Full Cost'
+    
+    const mult = getUnitMultiplier(unitName)
+    if (mult === 1) return 'Full Cost'
+    return `${(mult * 100).toFixed(1)}% of full cost`
+}
+
+// Helper to parse product name, portion name, and quantity from transaction items string
+export function parseTransactionItems(itemsStr: string): { productName: string; portionName: string; quantity: number } {
+    if (!itemsStr) return { productName: '', portionName: '', quantity: 1 }
+    const match = itemsStr.match(/^([^(:]+)(?:\s*\((.*?)\))?:\s*([0-9.]+)/)
+    if (match) {
+        return {
+            productName: match[1].trim(),
+            portionName: match[2] ? match[2].trim() : '',
+            quantity: Number(match[3]) || 1
+        }
+    }
+    const colonParts = itemsStr.split(':')
+    return {
+        productName: colonParts[0].trim(),
+        portionName: '',
+        quantity: colonParts[1] ? Number(colonParts[1].trim()) || 1 : 1
+    }
+}
+
+// Helper to parse product name, stock, prices, and encoded units from Supabase
 function parseProductRecord(row: any): Product {
     const rawName: string = row.name || ''
     
     // Check if name is formatted as: "Product Name (Unit 1 | Unit 2 | Unit 3)"
     const match = rawName.match(/^(.*?)\s*\((.*?)\)$/)
-    if (match) {
-        const cleanName = match[1].trim()
-        const unitsList = match[2].split('|').map(u => u.trim()).filter(Boolean)
-        return {
-            id: String(row.id),
-            name: cleanName,
-            variants: unitsList.map((unitName, idx) => ({
-                id: `${row.id}-v${idx}`,
-                product_id: String(row.id),
-                unit_name: unitName
-            }))
-        }
-    }
+    const cleanName = match ? match[1].trim() : rawName.trim()
+    const unitsList = match ? match[2].split('|').map(u => u.trim()).filter(Boolean) : []
 
-    // Check localStorage cache as fallback
+    // Check localStorage cache as fallback for units
     let cachedUnits: string[] = []
-    if (typeof window !== 'undefined') {
+    if (unitsList.length === 0 && typeof window !== 'undefined') {
         try {
             const raw = localStorage.getItem(`veriscale_units_${row.id}`)
             if (raw) cachedUnits = JSON.parse(raw)
         } catch {}
     }
 
-    const unitsList = cachedUnits.length > 0 ? cachedUnits : ['Standard Unit']
+    const finalUnits = unitsList.length > 0 ? unitsList : (cachedUnits.length > 0 ? cachedUnits : ['Single Piece'])
+
     return {
         id: String(row.id),
-        name: rawName,
-        variants: unitsList.map((unitName, idx) => ({
+        name: cleanName,
+        stock: typeof row.stock === 'number' ? row.stock : (Number(row.stock) || 0),
+        cost_price: typeof row.cost_price === 'number' ? row.cost_price : (Number(row.cost_price) || 0),
+        price: typeof row.price === 'number' ? row.price : (Number(row.price) || 0),
+        variants: finalUnits.map((unitName, idx) => ({
             id: `${row.id}-v${idx}`,
             product_id: String(row.id),
             unit_name: unitName
@@ -150,16 +219,29 @@ export default function Dashboard() {
         setEndDate('')
     }
 
-    // Modal State for Goods & Units (Create & Edit)
+    // Modal State for Products & Stock (Cost Price and Quantity Bought)
     const [isProductModalOpen, setIsProductModalOpen] = useState<boolean>(false)
     const [editingProduct, setEditingProduct] = useState<Product | null>(null)
     const [newProductName, setNewProductName] = useState<string>('')
+    const [newCostPrice, setNewCostPrice] = useState<number | ''>('')
+    const [newStock, setNewStock] = useState<number | ''>('')
     const [isSavingProduct, setIsSavingProduct] = useState<boolean>(false)
-    const [unitNames, setUnitNames] = useState<string[]>([
-        'Full Bag',
-        '1/2 Bag',
-        '1/4 Bag',
-    ])
+    const [unitNames, setUnitNames] = useState<string[]>(['Full Bag', '1/2 Bag', '1/4 Bag', '2/12 bag', '1/12 Bag'])
+
+    // Quick Restock Modal State
+    const [restockProduct, setRestockProduct] = useState<Product | null>(null)
+    const [restockQuantity, setRestockQuantity] = useState<number | ''>('')
+    const [isRestocking, setIsRestocking] = useState<boolean>(false)
+
+    // Edit Transaction Modal State
+    const [editingTransaction, setEditingTransaction] = useState<salesTransaction | null>(null)
+    const [editTxProductId, setEditTxProductId] = useState<string>('')
+    const [editTxVariantId, setEditTxVariantId] = useState<string>('')
+    const [editTxQuantity, setEditTxQuantity] = useState<number | ''>(1)
+    const [editTxCostPrice, setEditTxCostPrice] = useState<number | ''>('')
+    const [editTxSellingPrice, setEditTxSellingPrice] = useState<number | ''>('')
+    const [editTxDate, setEditTxDate] = useState<string>('')
+    const [isSavingTx, setIsSavingTx] = useState<boolean>(false)
 
     // Fetch live user data from Supabase
     const fetchData = useCallback(async () => {
@@ -195,7 +277,7 @@ export default function Dashboard() {
                 setTransactions([])
             }
 
-            // 3. Fetch Products for this user (directly from products table, no external variant table dependency)
+            // 3. Fetch Products for this user
             const { data: dbProducts, error: prodError } = await supabase
                 .from('products')
                 .select('*')
@@ -205,18 +287,28 @@ export default function Dashboard() {
                 const formattedProducts: Product[] = dbProducts.map(parseProductRecord)
                 setProducts(formattedProducts)
                 
-                // Auto-select first product & variant
-                setSelectedProductId(formattedProducts[0].id)
-                if (formattedProducts[0].variants && formattedProducts[0].variants.length > 0) {
-                    setSelectedVariantId(formattedProducts[0].variants[0].id)
+                // Auto-select first product & calculate cost price based on its unit portion
+                const firstProd = formattedProducts[0]
+                setSelectedProductId(firstProd.id)
+                setSellingPrice('') // The seller enters the selling price themselves
+                
+                if (firstProd.variants && firstProd.variants.length > 0) {
+                    const firstVar = firstProd.variants[0]
+                    setSelectedVariantId(firstVar.id)
+                    const multiplier = getUnitMultiplier(firstVar.unit_name)
+                    const calculatedCost = Math.round((firstProd.cost_price || 0) * multiplier * 100) / 100
+                    setCostPrice(calculatedCost > 0 ? calculatedCost : '')
                 } else {
                     setSelectedVariantId('')
+                    setCostPrice(firstProd.cost_price && firstProd.cost_price > 0 ? firstProd.cost_price : '')
                 }
             } else {
                 // User has no products yet
                 setProducts([])
                 setSelectedProductId('')
                 setSelectedVariantId('')
+                setSellingPrice('')
+                setCostPrice('')
             }
 
         } catch (err: any) {
@@ -255,18 +347,48 @@ export default function Dashboard() {
         return activeProduct.variants.find(v => v.id === selectedVariantId) || activeProduct.variants[0] || null
     }, [activeProduct, selectedVariantId])
 
-    // When product selection changes, select its first variant automatically
+    // When product selection changes, select its first variant and divide cost price accordingly
     function handleProductChange(newProdId: string) {
         if (newProdId === '__ADD_NEW__') {
             handleOpenCreateModal()
             return
         }
         setSelectedProductId(newProdId)
+        setSellingPrice('') // Seller inputs selling price per sale
+
         const prod = products.find(p => p.id === newProdId)
-        if (prod && prod.variants && prod.variants.length > 0) {
-            setSelectedVariantId(prod.variants[0].id)
+        if (prod) {
+            if (prod.variants && prod.variants.length > 0) {
+                const firstVar = prod.variants[0]
+                setSelectedVariantId(firstVar.id)
+                // When "1/2 Bag" or "1/4 Bag" is selected, divide the cost price!
+                const multiplier = getUnitMultiplier(firstVar.unit_name)
+                const calculatedCost = Math.round((prod.cost_price || 0) * multiplier * 100) / 100
+                setCostPrice(calculatedCost > 0 ? calculatedCost : '')
+            } else {
+                setSelectedVariantId('')
+                setCostPrice(prod.cost_price && prod.cost_price > 0 ? prod.cost_price : '')
+            }
         } else {
             setSelectedVariantId('')
+            setSellingPrice('')
+            setCostPrice('')
+        }
+    }
+
+    // When unit/portion changes (e.g. Full Bag -> 1/2 Bag -> 1/4 Bag), divide the cost price automatically!
+    function handleVariantChange(newVarId: string) {
+        setSelectedVariantId(newVarId)
+        if (!activeProduct) return
+
+        const variant = activeProduct.variants?.find(v => v.id === newVarId)
+        if (variant) {
+            const multiplier = getUnitMultiplier(variant.unit_name)
+            // e.g. Full Bag (mult = 1) -> stays the same
+            // e.g. 1/2 Bag (mult = 0.5) -> divides cost by 2
+            // e.g. 1/4 Bag (mult = 0.25) -> divides cost by 4
+            const calculatedCost = Math.round((activeProduct.cost_price || 0) * multiplier * 100) / 100
+            setCostPrice(calculatedCost > 0 ? calculatedCost : '')
         }
     }
 
@@ -274,28 +396,234 @@ export default function Dashboard() {
     async function handleOpenCreateModal() {
         const { data: { user } } = await supabase.auth.getUser()
         if (!user) {
-            setError("Authentication Required. Please log in to add goods and units.")
+            setError("Authentication Required. Please log in to add products.")
             return
         }
         setEditingProduct(null)
         setNewProductName('')
-        setUnitNames(['Full Bag', '1/2 Bag', '1/4 Bag'])
+        setNewCostPrice('')
+        setNewStock('')
+        setUnitNames(['Full Bag', '1/2 Bag', '1/4 Bag', '2/12 bag', '1/12 Bag'])
         setIsProductModalOpen(true)
     }
 
     async function handleOpenEditModal(prod: Product) {
         const { data: { user } } = await supabase.auth.getUser()
         if (!user) {
-            setError("Authentication Required. Please log in to edit goods and units.")
+            setError("Authentication Required. Please log in to edit products.")
             return
         }
         setEditingProduct(prod)
         setNewProductName(prod.name)
+        setNewCostPrice(prod.cost_price !== undefined ? prod.cost_price : '')
+        setNewStock(prod.stock !== undefined ? prod.stock : '')
         const existingUnits = prod.variants && prod.variants.length > 0 
             ? prod.variants.map(v => v.unit_name) 
-            : ['Standard Unit']
+            : ['Full Bag', '1/2 Bag', '1/4 Bag', '2/12 bag', '1/12 Bag']
         setUnitNames(existingUnits)
         setIsProductModalOpen(true)
+    }
+
+    function handleOpenRestockModal(prod: Product) {
+        setRestockProduct(prod)
+        setRestockQuantity('')
+    }
+
+    // Active transaction editing references
+    const activeEditProduct = useMemo(() => {
+        return products.find(p => p.id === editTxProductId) || null
+    }, [products, editTxProductId])
+
+    const activeEditVariant = useMemo(() => {
+        if (!activeEditProduct || !activeEditProduct.variants) return null
+        return activeEditProduct.variants.find(v => v.id === editTxVariantId) || activeEditProduct.variants[0] || null
+    }, [activeEditProduct, editTxVariantId])
+
+    const editLiveQty = typeof editTxQuantity === 'number' ? editTxQuantity : (Number(editTxQuantity) || 0)
+    const editLiveSellPrice = typeof editTxSellingPrice === 'number' ? editTxSellingPrice : (Number(editTxSellingPrice) || 0)
+    const editLiveCostPrice = typeof editTxCostPrice === 'number' ? editTxCostPrice : (Number(editTxCostPrice) || 0)
+
+    const editLiveTotalAmount = Math.round(editLiveQty * editLiveSellPrice * 100) / 100
+    const editLiveTotalCost = Math.round(editLiveQty * editLiveCostPrice * 100) / 100
+    const editLiveTotalProfit = Math.round((editLiveTotalAmount - editLiveTotalCost) * 100) / 100
+
+    function handleOpenEditTransaction(tx: salesTransaction) {
+        setEditingTransaction(tx)
+        const parsed = parseTransactionItems(tx.items)
+
+        const matchedProd = products.find(p => p.name.toLowerCase().trim() === parsed.productName.toLowerCase().trim()) || products[0] || null
+
+        if (matchedProd) {
+            setEditTxProductId(matchedProd.id)
+            let matchedVar = matchedProd.variants?.find(v => v.unit_name.toLowerCase().trim() === parsed.portionName.toLowerCase().trim())
+            if (!matchedVar && matchedProd.variants && matchedProd.variants.length > 0) {
+                matchedVar = matchedProd.variants[0]
+            }
+            setEditTxVariantId(matchedVar ? matchedVar.id : '')
+
+            if (matchedVar) {
+                const mult = getUnitMultiplier(matchedVar.unit_name)
+                const calculatedCost = Math.round((matchedProd.cost_price || 0) * mult * 100) / 100
+                setEditTxCostPrice(calculatedCost > 0 ? calculatedCost : '')
+            } else {
+                setEditTxCostPrice(matchedProd.cost_price || '')
+            }
+        } else {
+            setEditTxProductId('')
+            setEditTxVariantId('')
+            setEditTxCostPrice('')
+        }
+
+        const parsedQty = parsed.quantity > 0 ? parsed.quantity : 1
+        setEditTxQuantity(parsedQty)
+
+        const unitSell = Math.round((tx.totalAmount / parsedQty) * 100) / 100
+        setEditTxSellingPrice(unitSell > 0 ? unitSell : '')
+
+        const txDateStr = getLocalDateString(tx.date) || new Date().toISOString().split('T')[0]
+        setEditTxDate(txDateStr)
+    }
+
+    function handleEditTxProductChange(newProdId: string) {
+        setEditTxProductId(newProdId)
+        const prod = products.find(p => p.id === newProdId)
+        if (prod && prod.variants && prod.variants.length > 0) {
+            const firstVar = prod.variants[0]
+            setEditTxVariantId(firstVar.id)
+            const mult = getUnitMultiplier(firstVar.unit_name)
+            const calculatedCost = Math.round((prod.cost_price || 0) * mult * 100) / 100
+            setEditTxCostPrice(calculatedCost > 0 ? calculatedCost : '')
+        } else {
+            setEditTxVariantId('')
+            setEditTxCostPrice(prod?.cost_price && prod.cost_price > 0 ? prod.cost_price : '')
+        }
+    }
+
+    function handleEditTxVariantChange(newVarId: string) {
+        setEditTxVariantId(newVarId)
+        const prod = products.find(p => p.id === editTxProductId)
+        if (!prod) return
+        const variant = prod.variants?.find(v => v.id === newVarId)
+        if (variant) {
+            const mult = getUnitMultiplier(variant.unit_name)
+            const calculatedCost = Math.round((prod.cost_price || 0) * mult * 100) / 100
+            setEditTxCostPrice(calculatedCost > 0 ? calculatedCost : '')
+        }
+    }
+
+    async function handleUpdateTransaction(e: React.FormEvent) {
+        e.preventDefault()
+        if (!editingTransaction) return
+
+        const { data: { user } } = await supabase.auth.getUser()
+        if (!user) {
+            setError("Authentication Required. Please log in to edit transactions.")
+            return
+        }
+
+        if (!activeEditProduct || !activeEditVariant) {
+            alert('Please select a valid product and portion unit.')
+            return
+        }
+
+        if (editTxSellingPrice === '' || editLiveSellPrice <= 0) {
+            alert('Please enter a valid selling price.')
+            return
+        }
+
+        if (editLiveQty <= 0) {
+            alert('Please specify a quantity greater than zero.')
+            return
+        }
+
+        setIsSavingTx(true)
+
+        try {
+            const newItemsString = `${activeEditProduct.name} (${activeEditVariant.unit_name}): ${editLiveQty}`
+            
+            let newDateIso = new Date().toISOString()
+            if (editTxDate) {
+                const existingTime = editingTransaction.date ? new Date(editingTransaction.date).toTimeString().split(' ')[0] : '12:00:00'
+                const combined = new Date(`${editTxDate}T${existingTime}`)
+                newDateIso = isNaN(combined.getTime()) ? new Date(editTxDate).toISOString() : combined.toISOString()
+            }
+
+            // Inventory Stock Adjustment:
+            // 1. Calculate stock originally deducted by the old transaction
+            const oldParsed = parseTransactionItems(editingTransaction.items)
+            const oldProduct = products.find(p => p.name.toLowerCase().trim() === oldParsed.productName.toLowerCase().trim())
+            const oldMultiplier = getUnitMultiplier(oldParsed.portionName)
+            const oldStockUsed = oldParsed.quantity * oldMultiplier
+
+            // 2. Calculate stock required by the updated transaction
+            const newMultiplier = getUnitMultiplier(activeEditVariant.unit_name)
+            const newStockUsed = editLiveQty * newMultiplier
+
+            if (oldProduct && oldProduct.id === activeEditProduct.id) {
+                // Same product: net stock difference (restores old, deducts new)
+                const stockDifference = oldStockUsed - newStockUsed
+                const updatedStock = Math.max(0, Math.round(((activeEditProduct.stock || 0) + stockDifference) * 100) / 100)
+
+                await supabase
+                    .from('products')
+                    .update({ stock: updatedStock })
+                    .eq('id', activeEditProduct.id)
+
+                setProducts(prev => prev.map(p => p.id === activeEditProduct.id ? { ...p, stock: updatedStock } : p))
+            } else {
+                // Product changed!
+                // Restore stock to old product if it exists
+                if (oldProduct) {
+                    const restoredOldStock = Math.round(((oldProduct.stock || 0) + oldStockUsed) * 100) / 100
+                    await supabase
+                        .from('products')
+                        .update({ stock: restoredOldStock })
+                        .eq('id', oldProduct.id)
+
+                    setProducts(prev => prev.map(p => p.id === oldProduct.id ? { ...p, stock: restoredOldStock } : p))
+                }
+
+                // Deduct stock from new product
+                const newProductStock = Math.max(0, Math.round(((activeEditProduct.stock || 0) - newStockUsed) * 100) / 100)
+                await supabase
+                    .from('products')
+                    .update({ stock: newProductStock })
+                    .eq('id', activeEditProduct.id)
+
+                setProducts(prev => prev.map(p => p.id === activeEditProduct.id ? { ...p, stock: newProductStock } : p))
+            }
+
+            // Update transaction record in Supabase
+            const parsedTxId = isNaN(Number(editingTransaction.id)) ? editingTransaction.id : Number(editingTransaction.id)
+            const { error: txUpdateErr } = await supabase
+                .from('transactions')
+                .update({
+                    date: newDateIso,
+                    items: newItemsString,
+                    total_amount: editLiveTotalAmount,
+                    total_profit: editLiveTotalProfit
+                })
+                .eq('id', parsedTxId)
+
+            if (txUpdateErr) throw txUpdateErr
+
+            // Update local transactions state
+            setTransactions(prev => prev.map(t => t.id === editingTransaction.id ? {
+                ...t,
+                date: newDateIso,
+                items: newItemsString,
+                totalAmount: editLiveTotalAmount,
+                totalProfit: editLiveTotalProfit
+            } : t))
+
+            setEditingTransaction(null)
+            alert('Transaction record updated successfully!')
+        } catch (err: any) {
+            console.error('Update transaction error:', err)
+            alert(err.message || 'Failed to update transaction.')
+        } finally {
+            setIsSavingTx(false)
+        }
     }
 
     // Delete Product handler
@@ -507,10 +835,23 @@ export default function Dashboard() {
         return analyticsList.sort((a, b) => b.revenue - a.revenue)
     }, [products, filteredTransactions, totalRevenue, totalProfit])
 
+    // Inventory summary metrics
+    const totalInventoryPieces = useMemo(() => {
+        return products.reduce((acc, p) => acc + (Number(p.stock) || 0), 0)
+    }, [products])
+
+    const totalInventoryCapital = useMemo(() => {
+        return products.reduce((acc, p) => acc + ((Number(p.stock) || 0) * (Number(p.cost_price) || 0)), 0)
+    }, [products])
+
+    const lowStockCount = useMemo(() => {
+        return products.filter(p => (Number(p.stock) || 0) <= 5).length
+    }, [products])
+
     // Quick Preset Quantity Helpers
     const presetQuantities = [1, 2, 3, 5, 10]
 
-    // Delete Transaction
+    // Delete Transaction (with automatic stock restoration accounting for portions)
     async function deleteTransaction(id: string) {
         const { data: { user } } = await supabase.auth.getUser()
         if (!user) {
@@ -518,21 +859,45 @@ export default function Dashboard() {
             return
         }
 
+        const txToDelete = transactions.find(t => t.id === id)
         if (!confirm('Are you sure you want to delete this transaction?')) return
+
         try {
             const parsedId = isNaN(Number(id)) ? id : Number(id)
             const { error: delError } = await supabase.from('transactions').delete().eq('id', parsedId).select()
             if (delError) throw delError
 
+            // Restore stock accounting for portion fraction (e.g. 1/4 Bag restores 0.25)
+            let restoredMsg = ''
+            if (txToDelete && txToDelete.items) {
+                const match = txToDelete.items.match(/^([^(:]+)(?:\s*\((.*?)\))?:\s*([0-9.]+)/)
+                if (match) {
+                    const matchedName = match[1].trim()
+                    const portionName = match[2] ? match[2].trim() : ''
+                    const soldQty = Number(match[3]) || 0
+                    const targetProduct = products.find(p => p.name.toLowerCase().trim() === matchedName.toLowerCase().trim())
+                    
+                    if (targetProduct && soldQty > 0) {
+                        const multiplier = getUnitMultiplier(portionName)
+                        const stockToRestore = soldQty * multiplier
+                        const restoredStock = Math.round(((targetProduct.stock || 0) + stockToRestore) * 100) / 100
+                        
+                        await supabase.from('products').update({ stock: restoredStock }).eq('id', targetProduct.id)
+                        setProducts(prev => prev.map(p => p.id === targetProduct.id ? { ...p, stock: restoredStock } : p))
+                        restoredMsg = ` (Restored ${stockToRestore} unit(s) to "${targetProduct.name}")`
+                    }
+                }
+            }
+
             setTransactions(prev => prev.filter(t => t.id !== id))
-            alert('Transaction deleted successfully')
+            alert(`Transaction deleted successfully.${restoredMsg}`)
         } catch (err: any) {
             console.error('Delete transaction error:', err)
             alert(err.message || 'Failed to delete transaction.')
         }
     }
 
-    // Submit Quick Record Sale
+    // Submit Quick Record Sale (automatically reduces product inventory by portion fraction)
     async function handleRecordSale(e: React.FormEvent) {
         e.preventDefault()
 
@@ -547,14 +912,28 @@ export default function Dashboard() {
             return
         }
 
-        if (sellPrice < 0) {
-            alert('Please enter a valid selling price.')
+        if (sellingPrice === '' || sellPrice <= 0) {
+            alert('Please enter a valid selling price for this sale.')
             return
         }
 
         if (qty <= 0) {
             alert('Please specify a quantity greater than zero.')
             return
+        }
+
+        // Calculate exact stock portion to deduct (e.g. 1 of 1/4 Bag = 0.25 bags)
+        const portionMultiplier = getUnitMultiplier(activeVariant.unit_name)
+        const stockToDeduct = qty * portionMultiplier
+        const currentStock = Number(activeProduct.stock) || 0
+
+        // Inventory Stock Warning Check
+        if (currentStock <= 0) {
+            const proceed = confirm(`Notice: "${activeProduct.name}" is currently OUT OF STOCK (0 units in stock). Do you still want to proceed with recording this sale?`)
+            if (!proceed) return
+        } else if (stockToDeduct > currentStock) {
+            const proceed = confirm(`Notice: You are selling ${stockToDeduct} unit equivalent(s), but only have ${currentStock} unit(s) in stock. Do you want to proceed and reduce the stock?`)
+            if (!proceed) return
         }
 
         setIsSubmitting(true)
@@ -574,6 +953,20 @@ export default function Dashboard() {
             const { data, error: txError } = await supabase.from('transactions').insert([payload]).select()
             if (txError) throw txError
 
+            // Automatically decrement product stock in Supabase!
+            const newRemainingStock = Math.max(0, Math.round((currentStock - stockToDeduct) * 100) / 100)
+            const { error: stockErr } = await supabase
+                .from('products')
+                .update({ stock: newRemainingStock })
+                .eq('id', activeProduct.id)
+
+            if (stockErr) {
+                console.error('Failed to update product stock:', stockErr)
+            }
+
+            // Update local products state with the reduced stock
+            setProducts(prev => prev.map(p => p.id === activeProduct.id ? { ...p, stock: newRemainingStock } : p))
+
             const newTxId = data && data[0] ? String(data[0].id) : Math.random().toString()
 
             const newTx: salesTransaction = {
@@ -586,11 +979,12 @@ export default function Dashboard() {
 
             setTransactions(prev => [newTx, ...prev])
 
-            // Reset inputs for next sale
-            setSellingPrice('')
-            setCostPrice('')
+            // Reset inputs for next sale: reset quantity to 1, clear selling price for seller to enter on next sale
             setQuantity(1)
-            alert(`Sale recorded! ${activeProduct.name} (${activeVariant.unit_name}) × ${qty} for ₦${liveTotalAmount.toLocaleString()}`)
+            setSellingPrice('')
+            // Keep the cost price calculated for this portion
+
+            alert(`Sale recorded! Sold ${qty} × ${activeVariant.unit_name} of ${activeProduct.name}. Remaining stock: ${newRemainingStock} units.`)
         } catch (err: any) {
             console.error('Record sale error:', err)
             alert(err.message || 'Failed to record sale.')
@@ -599,14 +993,48 @@ export default function Dashboard() {
         }
     }
 
+    // Quick Restock Handler
+    async function handleQuickRestockSubmit(e: React.FormEvent) {
+        e.preventDefault()
+        if (!restockProduct) return
+        const additional = Number(restockQuantity)
+        if (isNaN(additional) || additional <= 0) {
+            alert('Please enter a valid number of units/pieces to add.')
+            return
+        }
+
+        setIsRestocking(true)
+        try {
+            const currentStock = Number(restockProduct.stock) || 0
+            const updatedStock = Math.round((currentStock + additional) * 100) / 100
+
+            const { error: restockErr } = await supabase
+                .from('products')
+                .update({ stock: updatedStock })
+                .eq('id', restockProduct.id)
+
+            if (restockErr) throw restockErr
+
+            setProducts(prev => prev.map(p => p.id === restockProduct.id ? { ...p, stock: updatedStock } : p))
+            alert(`Added ${additional} unit(s) to "${restockProduct.name}". New stock: ${updatedStock} units!`)
+            setRestockProduct(null)
+            setRestockQuantity('')
+        } catch (err: any) {
+            console.error('Restock error:', err)
+            alert(err.message || 'Failed to update stock.')
+        } finally {
+            setIsRestocking(false)
+        }
+    }
+
     // Preset unit loaders for the Product Setup Modal
     function applyUnitPreset(type: 'bags' | 'weight' | 'pieces') {
         if (type === 'bags') {
-            setUnitNames(['Full Bag', '1/2 Bag', '1/4 Bag'])
+            setUnitNames(['Full Bag', '1/2 Bag', '1/4 Bag', '2/12 bag', '1/12 Bag'])
         } else if (type === 'weight') {
             setUnitNames(['1 Kg', '1/2 Kg', '1/4 Kg'])
         } else if (type === 'pieces') {
-            setUnitNames(['Single Piece', 'Pack', 'Carton'])
+            setUnitNames(['Full Pack', '1/2 Pack', 'Single Piece'])
         }
     }
 
@@ -626,13 +1054,13 @@ export default function Dashboard() {
         setUnitNames(prev => prev.map((u, i) => i === index ? value : u))
     }
 
-    // Save New or Edited Product & Units
+    // Save New or Edited Product & Cost Price (Seller will enter Selling Price per sale)
     async function handleSaveProduct(e: React.FormEvent) {
         e.preventDefault()
 
         const { data: { user } } = await supabase.auth.getUser()
         if (!user) {
-            setError("Authentication Required. Please log in to manage goods and units.")
+            setError("Authentication Required. Please log in to manage products and stock.")
             setIsProductModalOpen(false)
             return
         }
@@ -647,6 +1075,9 @@ export default function Dashboard() {
             alert('Please enter at least one unit or portion name.')
             return
         }
+
+        const costPriceVal = Number(newCostPrice) || 0
+        const stockVal = Number(newStock) || 0
 
         setIsSavingProduct(true)
 
@@ -663,8 +1094,8 @@ export default function Dashboard() {
                     .update({ 
                         name: encodedName,
                         price: 0,
-                        cost_price: 0,
-                        stock: 0
+                        cost_price: costPriceVal,
+                        stock: stockVal
                     })
                     .eq('id', targetId)
 
@@ -687,6 +1118,8 @@ export default function Dashboard() {
                         return {
                             ...p,
                             name: newProductName.trim(),
+                            cost_price: costPriceVal,
+                            stock: stockVal,
                             variants: updatedVariants
                         }
                     }
@@ -694,9 +1127,9 @@ export default function Dashboard() {
                 }))
 
                 if (selectedProductId === targetId) {
-                    if (updatedVariants.length > 0 && !updatedVariants.some(v => v.id === selectedVariantId)) {
-                        setSelectedVariantId(updatedVariants[0].id)
-                    }
+                    const activeUnitName = updatedVariants.find(v => v.id === selectedVariantId)?.unit_name || updatedVariants[0]?.unit_name || ''
+                    const mult = getUnitMultiplier(activeUnitName)
+                    setCostPrice(Math.round(costPriceVal * mult * 100) / 100)
                 }
 
                 alert(`"${newProductName.trim()}" updated successfully!`)
@@ -709,8 +1142,8 @@ export default function Dashboard() {
                             name: encodedName,
                             user_id: user.id,
                             price: 0,
-                            cost_price: 0,
-                            stock: 0
+                            cost_price: costPriceVal,
+                            stock: stockVal
                         }
                     ])
                     .select()
@@ -735,23 +1168,34 @@ export default function Dashboard() {
                 const newProductObj: Product = {
                     id: createdProductId,
                     name: newProductName.trim(),
+                    cost_price: costPriceVal,
+                    stock: stockVal,
                     variants: createdVariants
                 }
 
                 setProducts(prev => [newProductObj, ...prev])
                 setSelectedProductId(createdProductId)
+                setSellingPrice('')
+                
                 if (createdVariants.length > 0) {
                     setSelectedVariantId(createdVariants[0].id)
+                    const mult = getUnitMultiplier(createdVariants[0].unit_name)
+                    setCostPrice(Math.round(costPriceVal * mult * 100) / 100)
+                } else {
+                    setSelectedVariantId('')
+                    setCostPrice(costPriceVal > 0 ? costPriceVal : '')
                 }
 
-                alert(`"${newProductObj.name}" added successfully!`)
+                alert(`"${newProductObj.name}" added successfully with ${stockVal} units in stock!`)
             }
 
             // Close modal & reset form
             setIsProductModalOpen(false)
             setEditingProduct(null)
             setNewProductName('')
-            setUnitNames(['Full Bag', '1/2 Bag', '1/4 Bag'])
+            setNewCostPrice('')
+            setNewStock('')
+            setUnitNames(['Full Bag', '1/2 Bag', '1/4 Bag', '2/12 bag', '1/12 Bag'])
         } catch (err: any) {
             console.error('Failed to save product:', err)
             alert(err.message || 'Failed to save product.')
@@ -812,7 +1256,7 @@ export default function Dashboard() {
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                     <div>
                         <h1 className="text-2xl md:text-3xl font-bold text-gray-900 tracking-tight">Sales & Analytics Overview</h1>
-                        <p className="mt-1 text-sm text-gray-600">Record sales, track units and portions, and monitor your profit effortlessly.</p>
+                        <p className="mt-1 text-sm text-gray-600">Track stock pieces, cost &amp; selling prices, automatic deductions, and profits effortlessly.</p>
                     </div>
                     <div className="flex items-center gap-3">
                         <button
@@ -820,7 +1264,7 @@ export default function Dashboard() {
                             className="flex items-center gap-2 px-4 py-2.5 bg-gray-900 hover:bg-gray-800 text-white text-sm font-semibold rounded-xl shadow-sm transition-all hover:shadow duration-200"
                         >
                             <Plus className="w-4 h-4 text-emerald-400" />
-                            <span>State Your Goods & Units</span>
+                            <span>Add Product &amp; Stock</span>
                         </button>
                     </div>
                 </div>
@@ -1043,7 +1487,7 @@ export default function Dashboard() {
                 </div>
 
                 {/* Metrics Cards with Per-Product Breakdown Accordions */}
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4 md:gap-6">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 md:gap-6">
                     
                     {/* 1. Total Revenue Card with Dropdown */}
                     <div className="bg-white rounded-2xl shadow-sm border border-gray-200 overflow-hidden transition-all duration-200">
@@ -1223,6 +1667,41 @@ export default function Dashboard() {
                         </div>
                     </div>
 
+                    {/* 4. In-Stock Inventory & Capital Value Card */}
+                    <div className="bg-white p-5 md:p-6 rounded-2xl shadow-sm border border-gray-200 flex flex-col justify-between">
+                        <div>
+                            <div className="flex items-center justify-between">
+                                <div className="flex items-center gap-2">
+                                    <span className="text-xs md:text-sm font-semibold text-gray-500 uppercase tracking-wider">In-Stock Inventory</span>
+                                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-100">
+                                        Live
+                                    </span>
+                                </div>
+                                <div className="p-2 bg-indigo-50 text-indigo-600 rounded-xl">
+                                    <Warehouse className="w-4 h-4" />
+                                </div>
+                            </div>
+                            <p className="mt-2 text-2xl md:text-3xl font-extrabold text-gray-900 tracking-tight">
+                                {totalInventoryPieces.toLocaleString()} <span className="text-sm font-normal text-gray-500">pieces</span>
+                            </p>
+                            <p className="text-[11px] text-gray-500 mt-1">
+                                ₦{totalInventoryCapital.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} stock capital
+                            </p>
+                        </div>
+                        <div className="mt-4 pt-3 border-t border-gray-100 flex items-center justify-between text-xs">
+                            <span className="text-gray-500">{products.length} products</span>
+                            {lowStockCount > 0 ? (
+                                <span className="text-amber-600 font-semibold flex items-center gap-1">
+                                    <AlertTriangle className="w-3.5 h-3.5" /> {lowStockCount} low stock
+                                </span>
+                            ) : (
+                                <span className="text-emerald-600 font-semibold flex items-center gap-1">
+                                    <CheckCircle2 className="w-3.5 h-3.5" /> Healthy stock
+                                </span>
+                            )}
+                        </div>
+                    </div>
+
                 </div>
 
                 {/* Main Content Grid: Record Sale Form on left, Transactions on right */}
@@ -1235,7 +1714,7 @@ export default function Dashboard() {
                             <div className="flex items-center justify-between border-b border-gray-100 pb-3">
                                 <div>
                                     <h2 className="text-lg font-bold text-gray-900">Record New Sale</h2>
-                                    <p className="text-xs text-gray-500">Select product & portion, enter prices</p>
+                                    <p className="text-xs text-gray-500">Auto-fills prices and reduces stock upon sale</p>
                                 </div>
                                 <div className="p-1.5 bg-indigo-50 text-indigo-600 rounded-lg">
                                     <Calculator className="w-4 h-4" />
@@ -1248,32 +1727,61 @@ export default function Dashboard() {
                                 <select
                                     value={selectedProductId}
                                     onChange={(e) => handleProductChange(e.target.value)}
-                                    className="w-full px-3.5 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm font-semibold text-gray-900 focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 transition-all outline-none"
+                                    className="w-full px-3.5 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm font-semibold text-gray-900 focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 transition-all outline-none cursor-pointer"
                                 >
                                     {products.length === 0 ? (
-                                        <option value="">No goods found (Add one below)</option>
+                                        <option value="">No products found (Add one below)</option>
                                     ) : (
                                         products.map(p => (
                                             <option key={p.id} value={p.id}>
-                                                {p.name}
+                                                {p.name} ({p.stock ?? 0} pcs in stock)
                                             </option>
                                         ))
                                     )}
-                                    <option value="__ADD_NEW__" className="text-indigo-600 font-bold">+ State New Goods & Units...</option>
+                                    <option value="__ADD_NEW__" className="text-indigo-600 font-bold">+ Add New Product &amp; Stock...</option>
                                 </select>
+
+                                {/* Live Product Stock & Price Status Indicator */}
+                                {activeProduct && (
+                                    <div className="pt-1 space-y-1">
+                                        <div className="flex items-center justify-between text-xs">
+                                            <span className="text-gray-500 font-medium">Available Inventory:</span>
+                                            {(activeProduct.stock ?? 0) <= 0 ? (
+                                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-bold text-xs bg-red-50 text-red-700 border border-red-200">
+                                                    <AlertCircle className="w-3 h-3" /> Out of Stock (0 pcs)
+                                                </span>
+                                            ) : (activeProduct.stock ?? 0) <= 5 ? (
+                                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-bold text-xs bg-amber-50 text-amber-700 border border-amber-200">
+                                                    <AlertTriangle className="w-3 h-3" /> Low Stock ({activeProduct.stock} pcs left)
+                                                </span>
+                                            ) : (
+                                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-bold text-xs bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                                    <CheckCircle2 className="w-3 h-3" /> {activeProduct.stock} pcs in stock
+                                                </span>
+                                            )}
+                                        </div>
+                                    </div>
+                                )}
                             </div>
 
-                            {/* 2. Portion / Unit Dropdown */}
+                            {/* 2. Portion / Unit Dropdown (Automatically divides cost price) */}
                             <div className="space-y-1.5">
-                                <label className="text-xs font-semibold text-gray-700 uppercase tracking-wider">Unit / Portion Sold</label>
+                                <div className="flex items-center justify-between">
+                                    <label className="text-xs font-semibold text-gray-700 uppercase tracking-wider">Unit / Portion Sold</label>
+                                    {activeVariant && (
+                                        <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-full border border-indigo-100">
+                                            {activeVariant.unit_name} ({getUnitPortionLabel(activeVariant.unit_name)})
+                                        </span>
+                                    )}
+                                </div>
                                 <select
                                     value={selectedVariantId}
-                                    onChange={(e) => setSelectedVariantId(e.target.value)}
+                                    onChange={(e) => handleVariantChange(e.target.value)}
                                     disabled={!activeProduct || !activeProduct.variants || activeProduct.variants.length === 0}
-                                    className="w-full px-3.5 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm font-semibold text-gray-900 focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 transition-all outline-none disabled:opacity-50"
+                                    className="w-full px-3.5 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm font-semibold text-gray-900 focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 transition-all outline-none disabled:opacity-50 cursor-pointer"
                                 >
                                     {(!activeProduct || !activeProduct.variants || activeProduct.variants.length === 0) ? (
-                                        <option value="">No units defined for this good</option>
+                                        <option value="">No units defined for this product</option>
                                     ) : (
                                         activeProduct.variants.map(v => (
                                             <option key={v.id} value={v.id}>
@@ -1284,36 +1792,66 @@ export default function Dashboard() {
                                 </select>
                             </div>
 
-                            {/* 3. Selling Price & Cost Price Inputs */}
-                            <div className="grid grid-cols-2 gap-3">
-                                <div className="space-y-1">
-                                    <label className="text-xs font-semibold text-gray-700 uppercase tracking-wider">Selling Price</label>
-                                    <input
-                                        type="number"
-                                        min="0"
-                                        required
-                                        placeholder="₦0"
-                                        value={sellingPrice}
-                                        onChange={(e) => setSellingPrice(e.target.value === '' ? '' : Number(e.target.value))}
-                                        className="w-full px-3.5 py-2 bg-white border border-gray-200 rounded-xl text-sm font-semibold text-gray-900 focus:border-indigo-500 outline-none"
-                                    />
+                            {/* 3. Cost Price (Auto-Divided) & Selling Price (Seller enters per sale) */}
+                            <div className="space-y-1">
+                                <div className="grid grid-cols-2 gap-3">
+                                    <div className="space-y-1">
+                                        <div className="flex items-center justify-between">
+                                            <label className="text-xs font-semibold text-gray-700 uppercase tracking-wider">Cost Price (₦)</label>
+                                            <span className="text-[10px] text-emerald-700 font-bold bg-emerald-50 px-1 rounded border border-emerald-100">
+                                                Auto-Divided
+                                            </span>
+                                        </div>
+                                        <input
+                                            type="number"
+                                            min="0"
+                                            placeholder="₦0"
+                                            value={costPrice}
+                                            onChange={(e) => setCostPrice(e.target.value === '' ? '' : Number(e.target.value))}
+                                            className="w-full px-3.5 py-2 bg-emerald-50/40 border border-emerald-200 rounded-xl text-sm font-bold text-emerald-950 focus:bg-white focus:border-emerald-500 outline-none"
+                                        />
+                                        <span className="text-[10px] text-gray-400 block truncate">
+                                            {activeProduct?.cost_price ? `Full bag cost: ₦${activeProduct.cost_price.toLocaleString()}` : ''}
+                                        </span>
+                                    </div>
+                                    <div className="space-y-1">
+                                        <div className="flex items-center justify-between">
+                                            <label className="text-xs font-semibold text-gray-700 uppercase tracking-wider">Selling Price (₦)</label>
+                                            <span className="text-[10px] text-indigo-700 font-bold bg-indigo-50 px-1 rounded border border-indigo-100">
+                                                You Enter
+                                            </span>
+                                        </div>
+                                        <input
+                                            type="number"
+                                            min="0"
+                                            required
+                                            placeholder="Enter price"
+                                            value={sellingPrice}
+                                            onChange={(e) => setSellingPrice(e.target.value === '' ? '' : Number(e.target.value))}
+                                            className="w-full px-3.5 py-2 bg-white border border-gray-300 rounded-xl text-sm font-bold text-gray-900 focus:border-indigo-500 outline-none ring-2 ring-indigo-50/60"
+                                        />
+                                        <span className="text-[10px] text-gray-400 block truncate">
+                                            Enter what you sold it for
+                                        </span>
+                                    </div>
                                 </div>
-                                <div className="space-y-1">
-                                    <label className="text-xs font-semibold text-gray-700 uppercase tracking-wider">Cost Price</label>
-                                    <input
-                                        type="number"
-                                        min="0"
-                                        placeholder="₦0"
-                                        value={costPrice}
-                                        onChange={(e) => setCostPrice(e.target.value === '' ? '' : Number(e.target.value))}
-                                        className="w-full px-3.5 py-2 bg-white border border-gray-200 rounded-xl text-sm font-semibold text-gray-700 focus:border-indigo-500 outline-none"
-                                    />
-                                </div>
+                                <p className="text-[10px] text-gray-500 pt-0.5">
+                                    💡 Cost price auto-divides when selecting <strong>{activeVariant?.unit_name || 'portion'}</strong>. You only type your selling price.
+                                </p>
                             </div>
 
-                            {/* 4. Quantity Selector */}
+                            {/* 4. Quantity Selector with Remaining Stock Preview */}
                             <div className="space-y-2">
-                                <label className="text-xs font-semibold text-gray-700 uppercase tracking-wider block">Quantity</label>
+                                <div className="flex items-center justify-between">
+                                    <label className="text-xs font-semibold text-gray-700 uppercase tracking-wider block">Quantity Sold</label>
+                                    {activeProduct && (
+                                        <span className="text-[11px] text-gray-500">
+                                            After sale: <strong className={((activeProduct.stock ?? 0) - qty) < 0 ? 'text-red-600 font-bold' : 'text-gray-800'}>
+                                                {Math.max(0, (activeProduct.stock ?? 0) - qty)} pcs
+                                            </strong>
+                                        </span>
+                                    )}
+                                </div>
                                 
                                 <div className="flex gap-2">
                                     {presetQuantities.map((preset) => {
@@ -1372,13 +1910,21 @@ export default function Dashboard() {
                                         ₦{liveTotalProfit.toLocaleString(undefined, { minimumFractionDigits: 2 })}
                                     </span>
                                 </div>
+                                {liveTotalAmount > 0 && (
+                                    <div className="flex justify-between items-center text-[11px] text-gray-400 pt-1 border-t border-indigo-100/60">
+                                        <span>Profit Margin:</span>
+                                        <span className="font-semibold text-emerald-700">
+                                            {((liveTotalProfit / liveTotalAmount) * 100).toFixed(1)}%
+                                        </span>
+                                    </div>
+                                )}
                             </div>
 
                             {/* 7. Submit Action Button */}
                             <button
                                 type="submit"
                                 disabled={isSubmitting || !activeProduct || !activeVariant}
-                                className="w-full py-3.5 px-4 bg-gray-900 hover:bg-gray-800 disabled:bg-gray-300 disabled:cursor-not-allowed text-white text-sm font-bold rounded-xl shadow-sm transition-all duration-200 flex items-center justify-center gap-2"
+                                className="w-full py-3.5 px-4 bg-gray-900 hover:bg-gray-800 disabled:bg-gray-300 disabled:cursor-not-allowed text-white text-sm font-bold rounded-xl shadow-sm transition-all duration-200 flex items-center justify-center gap-2 cursor-pointer"
                             >
                                 {isSubmitting ? (
                                     <>
@@ -1386,12 +1932,12 @@ export default function Dashboard() {
                                             <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
                                             <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z" />
                                         </svg>
-                                        <span>Recording Sale...</span>
+                                        <span>Recording Sale &amp; Updating Stock...</span>
                                     </>
                                 ) : (
                                     <>
                                         <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                                        <span>{products.length === 0 ? "State Goods First" : "Record Sale Now"}</span>
+                                        <span>{products.length === 0 ? "Add Product First" : "Record Sale & Deduct Stock"}</span>
                                     </>
                                 )}
                             </button>
@@ -1496,7 +2042,13 @@ export default function Dashboard() {
                                                         {activeDropdown?.id === tx.id && (
                                                             <>
                                                                 <div className="fixed inset-0 z-40" onClick={() => setActiveDropdown(null)}></div>
-                                                                <div className="absolute right-4 top-10 w-28 bg-white rounded-xl shadow-lg border border-gray-100 z-50 py-1 text-left">
+                                                                <div className="absolute right-4 top-10 w-32 bg-white rounded-xl shadow-lg border border-gray-100 z-50 py-1 text-left">
+                                                                    <button
+                                                                        onClick={() => { setActiveDropdown(null); handleOpenEditTransaction(tx); }}
+                                                                        className="w-full px-3 py-1.5 text-xs text-gray-700 hover:bg-gray-50 hover:text-indigo-600 flex items-center gap-2 font-medium cursor-pointer"
+                                                                    >
+                                                                        <Pencil className="w-3.5 h-3.5 text-indigo-600" /> Edit
+                                                                    </button>
                                                                     <button
                                                                         onClick={() => { setActiveDropdown(null); deleteTransaction(tx.id); }}
                                                                         className="w-full px-3 py-1.5 text-xs text-red-600 hover:bg-red-50 flex items-center gap-2 font-medium cursor-pointer"
@@ -1515,63 +2067,143 @@ export default function Dashboard() {
                             )}
                         </div>
 
-                        {/* Master Goods & Defined Units Directory */}
+                        {/* Products & Stock Inventory Directory */}
                         <div className="bg-white p-5 md:p-6 rounded-2xl shadow-sm border border-gray-200">
-                            <div className="flex items-center justify-between mb-4">
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
                                 <div className="flex items-center gap-2">
-                                    <Boxes className="w-4 h-4 text-indigo-600" />
-                                    <h3 className="text-base font-bold text-gray-900">Your Goods & Defined Units</h3>
+                                    <Boxes className="w-5 h-5 text-indigo-600" />
+                                    <div>
+                                        <h3 className="text-base font-bold text-gray-900">Your Products &amp; Stock Inventory</h3>
+                                        <p className="text-xs text-gray-500">Track purchase costs, selling prices, and remaining pieces</p>
+                                    </div>
                                 </div>
                                 <button
                                     onClick={handleOpenCreateModal}
-                                    className="text-xs font-semibold text-indigo-600 hover:text-indigo-800 transition-colors"
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-gray-900 hover:bg-gray-800 rounded-xl transition-colors shadow-2xs cursor-pointer"
                                 >
-                                    + Add Goods & Units
+                                    <Plus className="w-3.5 h-3.5 text-emerald-400" />
+                                    <span>Add Product &amp; Stock</span>
                                 </button>
                             </div>
 
                             {products.length === 0 ? (
                                 <div className="text-center py-10 text-gray-400 bg-gray-50/50 rounded-xl border border-dashed border-gray-200 space-y-2">
                                     <Boxes className="w-8 h-8 mx-auto text-gray-300" />
-                                    <p className="text-sm font-semibold text-gray-700">No goods added yet.</p>
-                                    <p className="text-xs text-gray-400">Click &quot;+ Add Goods &amp; Units&quot; to state your first product.</p>
+                                    <p className="text-sm font-semibold text-gray-700">No products added yet.</p>
+                                    <p className="text-xs text-gray-400">Click &quot;Add Product &amp; Stock&quot; to state your first product and its initial quantity.</p>
                                 </div>
                             ) : (
-                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                                    {products.map(p => (
-                                        <div key={p.id} className="p-3.5 rounded-xl border border-gray-100 bg-gray-50/60 space-y-2.5 hover:border-gray-200 transition-all">
-                                            <div className="flex justify-between items-center">
-                                                <div>
-                                                    <h4 className="font-bold text-sm text-gray-900">{p.name}</h4>
-                                                    <span className="text-[11px] text-gray-500">{p.variants?.length || 0} unit options</span>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                                    {products.map(p => {
+                                        const stockQty = Number(p.stock) || 0
+                                        const costP = Number(p.cost_price) || 0
+                                        const sellP = Number(p.price) || 0
+                                        const unitProfit = sellP - costP
+                                        const totalStockValue = stockQty * costP
+
+                                        return (
+                                            <div key={p.id} className="p-4 rounded-2xl border border-gray-200/80 bg-white space-y-3 hover:border-indigo-300 hover:shadow-xs transition-all">
+                                                
+                                                {/* Header & Stock Status */}
+                                                <div className="flex justify-between items-start gap-2">
+                                                    <div>
+                                                        <h4 className="font-bold text-sm text-gray-900 leading-tight">{p.name}</h4>
+                                                        <span className="text-[11px] text-gray-400">{p.variants?.length || 1} unit portion(s)</span>
+                                                    </div>
+                                                    
+                                                    {/* Stock Badge */}
+                                                    {stockQty <= 0 ? (
+                                                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-red-50 text-red-700 border border-red-200">
+                                                            <span className="w-1.5 h-1.5 rounded-full bg-red-500"></span>
+                                                            0 in stock
+                                                        </span>
+                                                    ) : stockQty <= 5 ? (
+                                                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-50 text-amber-700 border border-amber-200">
+                                                            <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse"></span>
+                                                            Low: {stockQty} left
+                                                        </span>
+                                                    ) : (
+                                                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+                                                            {stockQty} in stock
+                                                        </span>
+                                                    )}
                                                 </div>
-                                                <div className="flex items-center gap-1">
-                                                    <button
-                                                        onClick={() => handleOpenEditModal(p)}
-                                                        title="Edit Good & Units"
-                                                        className="flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-gray-700 hover:text-indigo-600 bg-white rounded-lg border border-gray-200 hover:border-indigo-200 transition-colors shadow-2xs"
-                                                    >
-                                                        <Pencil className="w-3 h-3 text-indigo-600" />
-                                                        <span>Edit</span>
-                                                    </button>
-                                                    <button
-                                                        onClick={() => handleDeleteProduct(p.id, p.name)}
-                                                        title="Delete Good"
-                                                        className="p-1.5 text-gray-400 hover:text-red-600 bg-white rounded-lg border border-gray-200 hover:border-red-200 transition-colors shadow-2xs"
-                                                    >
-                                                        <Trash2 className="w-3.5 h-3.5" />
-                                                    </button>
+
+                                                {/* Portion Cost Breakdown Grid (Shows every unit/portion with its divided cost) */}
+                                                <div className="flex flex-wrap gap-2 p-2.5 bg-gray-50/90 rounded-xl text-xs border border-gray-100">
+                                                    {p.variants && p.variants.length > 0 ? (
+                                                        p.variants.map((v) => {
+                                                            const mult = getUnitMultiplier(v.unit_name)
+                                                            const unitCost = Math.round(costP * mult * 100) / 100
+                                                            const formula = getUnitPortionLabel(v.unit_name)
+                                                            return (
+                                                                <div key={v.id} className="bg-white px-2.5 py-1.5 rounded-lg border border-gray-200/70 shadow-2xs flex-1 min-w-[85px]">
+                                                                    <span className="text-gray-500 block text-[10px] font-semibold truncate">
+                                                                        {v.unit_name}
+                                                                    </span>
+                                                                    <span className="font-extrabold text-gray-900 text-xs">
+                                                                        ₦{unitCost.toLocaleString()}
+                                                                    </span>
+                                                                    <span className="text-[9px] text-indigo-600 block font-medium">
+                                                                        {formula}
+                                                                    </span>
+                                                                </div>
+                                                            )
+                                                        })
+                                                    ) : (
+                                                        <div className="bg-white px-2.5 py-1.5 rounded-lg border border-gray-200/70 shadow-2xs flex-1">
+                                                            <span className="text-gray-400 block text-[10px] font-semibold">Full Unit</span>
+                                                            <span className="font-extrabold text-gray-900">₦{costP.toLocaleString()}</span>
+                                                        </div>
+                                                    )}
                                                 </div>
+
+                                                {/* Stock Value & Units */}
+                                                <div className="flex items-center justify-between text-[11px] text-gray-500 pt-0.5">
+                                                    <span>Total Stock Capital: <strong className="text-gray-900">₦{totalStockValue.toLocaleString()}</strong></span>
+                                                    <div className="flex flex-wrap gap-1">
+                                                        {p.variants?.map(v => (
+                                                            <span key={v.id} className="bg-gray-100 text-gray-600 px-1.5 py-0.5 rounded text-[10px] font-medium">
+                                                                {v.unit_name}
+                                                            </span>
+                                                        ))}
+                                                    </div>
+                                                </div>
+
+                                                {/* Action Buttons: Restock, Edit, Delete */}
+                                                <div className="flex items-center justify-between pt-2 border-t border-gray-100">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleOpenRestockModal(p)}
+                                                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-emerald-700 hover:text-emerald-800 bg-emerald-50 hover:bg-emerald-100 rounded-lg transition-colors cursor-pointer"
+                                                    >
+                                                        <PackagePlus className="w-3.5 h-3.5" />
+                                                        <span>+ Restock Bags</span>
+                                                    </button>
+                                                    <div className="flex items-center gap-1.5">
+                                                        <button
+                                                            onClick={() => handleOpenEditModal(p)}
+                                                            title="Edit Product, Cost & Stock"
+                                                            className="flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-gray-700 hover:text-indigo-600 bg-white rounded-lg border border-gray-200 hover:border-indigo-200 transition-colors shadow-2xs cursor-pointer"
+                                                        >
+                                                            <Pencil className="w-3 h-3 text-indigo-600" />
+                                                            <span>Edit</span>
+                                                        </button>
+                                                        <button
+                                                            onClick={() => handleDeleteProduct(p.id, p.name)}
+                                                            title="Delete Product"
+                                                            className="flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-gray-500 hover:text-red-600 bg-white hover:bg-red-50 rounded-lg border border-gray-200 hover:border-red-200 transition-colors shadow-2xs cursor-pointer"
+                                                        >
+                                                            <Trash2 className="w-3 h-3" />
+                                                            <span>Delete</span>
+                                                        </button>
+                                                    </div>
+                                                </div>
+
                                             </div>
-                                            <div className="flex flex-wrap gap-1.5 pt-0.5">
-                                                {p.variants?.map(v => (
-                                                    <span key={v.id} className="text-[11px] bg-white text-gray-700 border border-gray-200 px-2 py-0.5 rounded-md font-medium">
-                                                        {v.unit_name}
-                                                    </span>
-                                                ))}
-                                            </div>
-                                        </div>
-                                    ))}
+                                        )
+                                    })}
                                 </div>
                             )}
                         </div>
@@ -1590,124 +2222,467 @@ export default function Dashboard() {
                         <div className="flex items-center justify-between border-b border-gray-100 pb-3">
                             <div>
                                 <h3 className="text-xl font-extrabold text-gray-900">
-                                    {editingProduct ? `Edit "${editingProduct.name}"` : "State Your Goods & Units"}
+                                    {editingProduct ? `Edit "${editingProduct.name}"` : "Add Product & Stock"}
                                 </h3>
                                 <p className="text-xs text-gray-500">
                                     {editingProduct 
-                                        ? "Update the product name or add/remove its selling units." 
-                                        : "Name your item and the portions/units it can be sold in."}
+                                        ? "Update full bag cost price and total stock pieces/bags." 
+                                        : "Enter product name, cost price for a full bag, and initial stock bought."}
                                 </p>
                             </div>
                             <button
                                 onClick={() => { setIsProductModalOpen(false); setEditingProduct(null); }}
-                                className="p-2 text-gray-400 hover:text-gray-700 rounded-full hover:bg-gray-100"
+                                className="p-2 text-gray-400 hover:text-gray-700 rounded-full hover:bg-gray-100 cursor-pointer"
                             >
                                 <X className="w-5 h-5" />
                             </button>
                         </div>
 
-                        <form onSubmit={handleSaveProduct} className="space-y-5">
+                        <form onSubmit={handleSaveProduct} className="space-y-4">
                             
-                            {/* Product Name */}
+                            {/* 1. Product Name */}
                             <div className="space-y-1.5">
                                 <label className="text-xs font-bold text-gray-700 uppercase tracking-wider">Product Name</label>
                                 <input
                                     type="text"
                                     required
-                                    placeholder="e.g. Rice, Sugar, Fabric, Palm Oil"
+                                    placeholder="e.g. Basmati Rice, Sugar, Beans, Flour, Palm Oil"
                                     value={newProductName}
                                     onChange={(e) => setNewProductName(e.target.value)}
                                     className="w-full px-3.5 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm text-gray-900 font-semibold focus:bg-white focus:border-indigo-500 outline-none"
                                 />
                             </div>
 
-                            {/* Quick Unit Presets */}
-                            <div className="space-y-2">
-                                <div className="flex justify-between items-center">
-                                    <label className="text-xs font-bold text-gray-700 uppercase tracking-wider">Unit Presets</label>
-                                    <span className="text-[11px] text-gray-400">Click to autofill unit options</span>
+                            {/* 2. Cost Price (Full Bag / Unit Cost) */}
+                            <div className="space-y-1.5">
+                                <label className="text-xs font-bold text-gray-700 uppercase tracking-wider">
+                                    Cost Price (₦) — Full Unit / Full Bag Cost
+                                </label>
+                                <input
+                                    type="number"
+                                    min="0"
+                                    required
+                                    placeholder="e.g. ₦80,000"
+                                    value={newCostPrice}
+                                    onChange={(e) => setNewCostPrice(e.target.value === '' ? '' : Number(e.target.value))}
+                                    className="w-full px-3.5 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm text-gray-900 font-semibold focus:bg-white focus:border-indigo-500 outline-none"
+                                />
+                                <span className="text-[10px] text-gray-400 block">
+                                    What you paid for 1 full bag/unit. When you sell 1/2, 1/4, 2/12, or 1/12 bag, the system will divide this cost automatically.
+                                </span>
+                            </div>
+
+                            {/* 3. Pieces / Bags Bought */}
+                            <div className="space-y-1.5">
+                                <label className="text-xs font-bold text-gray-700 uppercase tracking-wider">
+                                    How Many Pieces / Bags Did You Buy?
+                                </label>
+                                <input
+                                    type="number"
+                                    min="0"
+                                    required
+                                    placeholder="e.g. 50"
+                                    value={newStock}
+                                    onChange={(e) => setNewStock(e.target.value === '' ? '' : Number(e.target.value))}
+                                    className="w-full px-3.5 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm text-gray-900 font-semibold focus:bg-white focus:border-indigo-500 outline-none"
+                                />
+                                <span className="text-[10px] text-gray-400 block">
+                                    Total bags or pieces currently available in your inventory.
+                                </span>
+                            </div>
+
+                            {/* 4. Live Automatic Portion Cost Breakdown (Dynamically displays every defined unit) */}
+                            {Number(newCostPrice) > 0 && (
+                                <div className="p-3.5 bg-gradient-to-br from-indigo-50/80 to-emerald-50/80 rounded-2xl border border-indigo-100 space-y-2.5">
+                                    <div className="flex items-center justify-between text-xs font-bold text-gray-800">
+                                        <span>Automatic Portion Cost Breakdown:</span>
+                                        <span className="text-[10px] text-indigo-700 bg-white px-2 py-0.5 rounded-full border border-indigo-100">
+                                            Calculated Live
+                                        </span>
+                                    </div>
+                                    <div className="flex flex-wrap gap-2 text-xs">
+                                        {unitNames.filter(u => u.trim() !== '').map((unit, idx) => {
+                                            const mult = getUnitMultiplier(unit)
+                                            const unitCost = Math.round((Number(newCostPrice) || 0) * mult * 100) / 100
+                                            const label = getUnitPortionLabel(unit)
+                                            return (
+                                                <div key={idx} className="bg-white p-2.5 rounded-xl border border-indigo-100 shadow-2xs text-center flex-1 min-w-[95px]">
+                                                    <span className="text-gray-600 block text-[11px] font-bold truncate">{unit}</span>
+                                                    <span className="font-extrabold text-indigo-950 text-xs">₦{unitCost.toLocaleString()}</span>
+                                                    <span className="text-[9px] text-indigo-600 block mt-0.5 font-medium">{label}</span>
+                                                </div>
+                                            )
+                                        })}
+                                    </div>
+                                    {Number(newStock) > 0 && (
+                                        <div className="flex justify-between items-center text-xs pt-1.5 border-t border-indigo-100 text-gray-700">
+                                            <span>Total Inventory Capital ({newStock} bags/units):</span>
+                                            <strong className="text-gray-900 font-extrabold">
+                                                ₦{((Number(newStock) || 0) * (Number(newCostPrice) || 0)).toLocaleString()}
+                                            </strong>
+                                        </div>
+                                    )}
                                 </div>
-                                <div className="flex flex-wrap gap-2">
+                            )}
+
+                            {/* 5. Units / Portions Setup */}
+                            <div className="space-y-2 pt-1 border-t border-gray-100">
+                                <div className="flex justify-between items-center">
+                                    <label className="text-xs font-bold text-gray-700 uppercase tracking-wider">Portion / Selling Units</label>
+                                    <span className="text-[10px] text-gray-400">Optional custom units</span>
+                                </div>
+                                <div className="flex flex-wrap gap-1.5">
+                                    <button
+                                        type="button"
+                                        onClick={() => applyUnitPreset('pieces')}
+                                        className="px-2.5 py-1 text-xs font-semibold bg-purple-50 text-purple-700 border border-purple-200 rounded-lg hover:bg-purple-100 transition-colors cursor-pointer"
+                                    >
+                                        📦 Pieces (Single, Pack, Carton)
+                                    </button>
                                     <button
                                         type="button"
                                         onClick={() => applyUnitPreset('bags')}
-                                        className="px-3 py-1.5 text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 rounded-lg hover:bg-indigo-100 transition-colors"
+                                        className="px-2.5 py-1 text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 rounded-lg hover:bg-indigo-100 transition-colors cursor-pointer"
                                     >
-                                        🌾 Bags (Full, 1/2, 1/4)
+                                        🌾 Bags &amp; Portions (Full, 1/2, 1/4, 2/12, 1/12)
                                     </button>
                                     <button
                                         type="button"
                                         onClick={() => applyUnitPreset('weight')}
-                                        className="px-3 py-1.5 text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-lg hover:bg-emerald-100 transition-colors"
+                                        className="px-2.5 py-1 text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-lg hover:bg-emerald-100 transition-colors cursor-pointer"
                                     >
-                                        ⚖️ Weight (1kg, 1/2kg, 1/4kg)
-                                    </button>
-                                    <button
-                                        type="button"
-                                        onClick={() => applyUnitPreset('pieces')}
-                                        className="px-3 py-1.5 text-xs font-semibold bg-purple-50 text-purple-700 border border-purple-200 rounded-lg hover:bg-purple-100 transition-colors"
-                                    >
-                                        📦 Pieces (Single, Pack, Carton)
-                                    </button>
-                                </div>
-                            </div>
-
-                            {/* Dynamic Unit Rows */}
-                            <div className="space-y-2.5">
-                                <div className="flex justify-between items-center">
-                                    <label className="text-xs font-bold text-gray-700 uppercase tracking-wider">Available Units / Portions</label>
-                                    <button
-                                        type="button"
-                                        onClick={addUnitRow}
-                                        className="flex items-center gap-1 text-xs font-bold text-indigo-600 hover:text-indigo-800"
-                                    >
-                                        <Plus className="w-3.5 h-3.5" /> Add Unit
+                                        ⚖️ Weight (1kg, 1/2kg)
                                     </button>
                                 </div>
 
-                                <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                                <div className="space-y-2 max-h-40 overflow-y-auto pr-1 pt-1">
                                     {unitNames.map((unit, idx) => (
                                         <div key={idx} className="flex items-center gap-2">
                                             <input
                                                 type="text"
                                                 required
-                                                placeholder={`e.g. Full Bag, 1/2 Bag, Cup, Kg`}
+                                                placeholder={`e.g. Single Piece, Pack, 1 Kg`}
                                                 value={unit}
                                                 onChange={(e) => updateUnitName(idx, e.target.value)}
-                                                className="flex-1 px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-semibold text-gray-800 focus:bg-white focus:border-indigo-500 outline-none"
+                                                className="flex-1 px-3 py-1.5 bg-gray-50 border border-gray-200 rounded-xl text-xs font-semibold text-gray-800 focus:bg-white focus:border-indigo-500 outline-none"
                                             />
                                             <button
                                                 type="button"
                                                 onClick={() => removeUnitRow(idx)}
-                                                className="p-2 text-gray-400 hover:text-red-600 rounded-lg hover:bg-gray-100 transition-colors"
+                                                className="p-1.5 text-gray-400 hover:text-red-600 rounded-lg hover:bg-gray-100 transition-colors cursor-pointer"
                                             >
-                                                <Trash2 className="w-4 h-4" />
+                                                <Trash2 className="w-3.5 h-3.5" />
                                             </button>
                                         </div>
                                     ))}
                                 </div>
+                                <button
+                                    type="button"
+                                    onClick={addUnitRow}
+                                    className="inline-flex items-center gap-1 text-xs font-bold text-indigo-600 hover:text-indigo-800 cursor-pointer"
+                                >
+                                    <Plus className="w-3.5 h-3.5" /> Add another unit
+                                </button>
                             </div>
 
                             {/* Modal Actions */}
-                            <div className="flex justify-end gap-3 pt-4 border-t border-gray-100">
+                            <div className="flex items-center justify-between pt-3 border-t border-gray-100">
+                                {editingProduct ? (
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            const prod = editingProduct
+                                            setIsProductModalOpen(false)
+                                            setEditingProduct(null)
+                                            handleDeleteProduct(prod.id, prod.name)
+                                        }}
+                                        className="px-3.5 py-2.5 text-xs font-semibold text-red-600 hover:text-red-700 bg-red-50 hover:bg-red-100 rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer"
+                                    >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                        <span>Delete Product</span>
+                                    </button>
+                                ) : (
+                                    <div></div>
+                                )}
+                                <div className="flex items-center gap-2">
+                                    <button
+                                        type="button"
+                                        onClick={() => { setIsProductModalOpen(false); setEditingProduct(null); }}
+                                        className="px-4 py-2.5 text-xs font-semibold text-gray-600 bg-gray-100 hover:bg-gray-200 rounded-xl transition-colors cursor-pointer"
+                                    >
+                                        Cancel
+                                    </button>
+                                    <button
+                                        type="submit"
+                                        disabled={isSavingProduct}
+                                        className="px-5 py-2.5 text-xs font-bold text-white bg-gray-900 hover:bg-gray-800 disabled:opacity-50 rounded-xl shadow-sm transition-all flex items-center gap-2 cursor-pointer"
+                                    >
+                                        {isSavingProduct ? "Saving..." : (editingProduct ? "Update Product & Stock" : "Save Product & Stock")}
+                                    </button>
+                                </div>
+                            </div>
+
+                        </form>
+
+                    </div>
+                </div>
+            )}
+
+            {/* QUICK RESTOCK MODAL */}
+            {restockProduct && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-gray-900/60 backdrop-blur-xs">
+                    <div className="bg-white rounded-3xl shadow-2xl border border-gray-100 max-w-md w-full p-6 space-y-4">
+                        <div className="flex items-center justify-between border-b border-gray-100 pb-3">
+                            <div className="flex items-center gap-2.5">
+                                <div className="p-2 bg-emerald-50 text-emerald-600 rounded-xl">
+                                    <PackagePlus className="w-5 h-5" />
+                                </div>
+                                <div>
+                                    <h3 className="text-lg font-bold text-gray-900">Restock Product</h3>
+                                    <p className="text-xs text-gray-500">Add pieces bought to update inventory</p>
+                                </div>
+                            </div>
+                            <button
+                                onClick={() => { setRestockProduct(null); setRestockQuantity(''); }}
+                                className="p-1.5 text-gray-400 hover:text-gray-700 rounded-full hover:bg-gray-100 cursor-pointer"
+                            >
+                                <X className="w-5 h-5" />
+                            </button>
+                        </div>
+
+                        <form onSubmit={handleQuickRestockSubmit} className="space-y-4">
+                            <div className="p-3 bg-gray-50 rounded-xl space-y-1">
+                                <span className="text-xs text-gray-400 block font-medium">Selected Product:</span>
+                                <h4 className="font-bold text-sm text-gray-900">{restockProduct.name}</h4>
+                                <div className="flex items-center justify-between text-xs text-gray-600 pt-1">
+                                    <span>Current Stock: <strong className="text-gray-900">{restockProduct.stock ?? 0} pieces</strong></span>
+                                    <span>Cost: ₦{(restockProduct.cost_price ?? 0).toLocaleString()}</span>
+                                </div>
+                            </div>
+
+                            <div className="space-y-1.5">
+                                <label className="text-xs font-bold text-gray-700 uppercase tracking-wider">
+                                    How many new pieces did you buy?
+                                </label>
+                                <input
+                                    type="number"
+                                    min="1"
+                                    required
+                                    autoFocus
+                                    placeholder="e.g. 20, 50, 100"
+                                    value={restockQuantity}
+                                    onChange={(e) => setRestockQuantity(e.target.value === '' ? '' : Number(e.target.value))}
+                                    className="w-full px-3.5 py-2.5 bg-white border border-gray-200 rounded-xl text-sm font-semibold text-gray-900 focus:border-indigo-500 outline-none"
+                                />
+                            </div>
+
+                            {Number(restockQuantity) > 0 && (
+                                <div className="p-3 bg-emerald-50/70 rounded-xl border border-emerald-100 text-xs flex justify-between items-center text-emerald-900">
+                                    <span>New Total Stock:</span>
+                                    <span className="font-extrabold text-sm text-emerald-700">
+                                        {(restockProduct.stock ?? 0) + Number(restockQuantity)} pieces
+                                    </span>
+                                </div>
+                            )}
+
+                            <div className="flex justify-end gap-2.5 pt-2">
                                 <button
                                     type="button"
-                                    onClick={() => { setIsProductModalOpen(false); setEditingProduct(null); }}
-                                    className="px-4 py-2.5 text-xs font-semibold text-gray-600 bg-gray-100 hover:bg-gray-200 rounded-xl transition-colors"
+                                    onClick={() => { setRestockProduct(null); setRestockQuantity(''); }}
+                                    className="px-4 py-2 text-xs font-semibold text-gray-600 bg-gray-100 hover:bg-gray-200 rounded-xl transition-colors cursor-pointer"
                                 >
                                     Cancel
                                 </button>
                                 <button
                                     type="submit"
-                                    disabled={isSavingProduct}
-                                    className="px-5 py-2.5 text-xs font-bold text-white bg-gray-900 hover:bg-gray-800 disabled:opacity-50 rounded-xl shadow-sm transition-all flex items-center gap-2"
+                                    disabled={isRestocking || !restockQuantity || Number(restockQuantity) <= 0}
+                                    className="px-5 py-2 text-xs font-bold text-white bg-gray-900 hover:bg-gray-800 disabled:opacity-50 rounded-xl shadow-sm transition-all flex items-center gap-1.5 cursor-pointer"
                                 >
-                                    {isSavingProduct ? "Saving..." : (editingProduct ? "Update Good & Units" : "Save Goods & Units")}
+                                    <PackagePlus className="w-4 h-4 text-emerald-400" />
+                                    <span>{isRestocking ? "Updating Stock..." : "Confirm Restock"}</span>
                                 </button>
                             </div>
-
                         </form>
+                    </div>
+                </div>
+            )}
 
+            {/* EDIT TRANSACTION MODAL */}
+            {editingTransaction && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-gray-900/60 backdrop-blur-xs">
+                    <div className="bg-white rounded-3xl shadow-2xl border border-gray-100 max-w-lg w-full p-6 space-y-4 max-h-[90vh] overflow-y-auto">
+                        <div className="flex items-center justify-between border-b border-gray-100 pb-3">
+                            <div className="flex items-center gap-2.5">
+                                <div className="p-2 bg-indigo-50 text-indigo-600 rounded-xl">
+                                    <Pencil className="w-5 h-5" />
+                                </div>
+                                <div>
+                                    <h3 className="text-lg font-bold text-gray-900">Edit Transaction Record</h3>
+                                    <p className="text-xs text-gray-500">Update sale details, portion, prices, or date</p>
+                                </div>
+                            </div>
+                            <button
+                                onClick={() => setEditingTransaction(null)}
+                                className="p-1.5 text-gray-400 hover:text-gray-700 rounded-full hover:bg-gray-100 cursor-pointer"
+                            >
+                                <X className="w-5 h-5" />
+                            </button>
+                        </div>
+
+                        <form onSubmit={handleUpdateTransaction} className="space-y-4">
+                            {/* 1. Product Selection */}
+                            <div className="space-y-1.5">
+                                <label className="text-xs font-bold text-gray-700 uppercase tracking-wider">Product</label>
+                                <select
+                                    value={editTxProductId}
+                                    onChange={(e) => handleEditTxProductChange(e.target.value)}
+                                    className="w-full px-3.5 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm font-semibold text-gray-900 focus:bg-white focus:border-indigo-500 outline-none cursor-pointer"
+                                >
+                                    {products.map(p => (
+                                        <option key={p.id} value={p.id}>
+                                            {p.name} ({p.stock ?? 0} pcs in stock)
+                                        </option>
+                                    ))}
+                                </select>
+                            </div>
+
+                            {/* 2. Portion / Unit Sold */}
+                            <div className="space-y-1.5">
+                                <div className="flex items-center justify-between">
+                                    <label className="text-xs font-bold text-gray-700 uppercase tracking-wider">Unit / Portion Sold</label>
+                                    {activeEditVariant && (
+                                        <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-full border border-indigo-100">
+                                            {activeEditVariant.unit_name} ({getUnitPortionLabel(activeEditVariant.unit_name)})
+                                        </span>
+                                    )}
+                                </div>
+                                <select
+                                    value={editTxVariantId}
+                                    onChange={(e) => handleEditTxVariantChange(e.target.value)}
+                                    disabled={!activeEditProduct || !activeEditProduct.variants || activeEditProduct.variants.length === 0}
+                                    className="w-full px-3.5 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm font-semibold text-gray-900 focus:bg-white focus:border-indigo-500 outline-none cursor-pointer"
+                                >
+                                    {activeEditProduct?.variants?.map(v => (
+                                        <option key={v.id} value={v.id}>
+                                            {v.unit_name}
+                                        </option>
+                                    ))}
+                                </select>
+                            </div>
+
+                            {/* 3. Cost Price & Selling Price */}
+                            <div className="grid grid-cols-2 gap-3">
+                                <div className="space-y-1">
+                                    <div className="flex items-center justify-between">
+                                        <label className="text-xs font-bold text-gray-700 uppercase tracking-wider">Cost Price (₦)</label>
+                                        <span className="text-[10px] text-emerald-700 font-bold bg-emerald-50 px-1 rounded border border-emerald-100">
+                                            Auto-Divided
+                                        </span>
+                                    </div>
+                                    <input
+                                        type="number"
+                                        min="0"
+                                        placeholder="₦0"
+                                        value={editTxCostPrice}
+                                        onChange={(e) => setEditTxCostPrice(e.target.value === '' ? '' : Number(e.target.value))}
+                                        className="w-full px-3.5 py-2 bg-emerald-50/40 border border-emerald-200 rounded-xl text-sm font-bold text-emerald-950 focus:bg-white focus:border-emerald-500 outline-none"
+                                    />
+                                    <span className="text-[10px] text-gray-400 block truncate">
+                                        {activeEditProduct?.cost_price ? `Full unit cost: ₦${activeEditProduct.cost_price.toLocaleString()}` : ''}
+                                    </span>
+                                </div>
+
+                                <div className="space-y-1">
+                                    <div className="flex items-center justify-between">
+                                        <label className="text-xs font-bold text-gray-700 uppercase tracking-wider">Selling Price (₦)</label>
+                                        <span className="text-[10px] text-indigo-700 font-bold bg-indigo-50 px-1 rounded border border-indigo-100">
+                                            Per Unit
+                                        </span>
+                                    </div>
+                                    <input
+                                        type="number"
+                                        min="0"
+                                        required
+                                        placeholder="₦0"
+                                        value={editTxSellingPrice}
+                                        onChange={(e) => setEditTxSellingPrice(e.target.value === '' ? '' : Number(e.target.value))}
+                                        className="w-full px-3.5 py-2 bg-white border border-gray-300 rounded-xl text-sm font-bold text-gray-900 focus:border-indigo-500 outline-none ring-2 ring-indigo-50/60"
+                                    />
+                                    <span className="text-[10px] text-gray-400 block truncate">
+                                        Unit selling price
+                                    </span>
+                                </div>
+                            </div>
+
+                            {/* 4. Quantity Sold & Date */}
+                            <div className="grid grid-cols-2 gap-3">
+                                <div className="space-y-1">
+                                    <label className="text-xs font-bold text-gray-700 uppercase tracking-wider">Quantity Sold</label>
+                                    <input
+                                        type="number"
+                                        min="1"
+                                        required
+                                        value={editTxQuantity}
+                                        onChange={(e) => setEditTxQuantity(e.target.value === '' ? '' : Number(e.target.value))}
+                                        className="w-full px-3.5 py-2 bg-white border border-gray-200 rounded-xl text-sm font-semibold text-gray-900 focus:border-indigo-500 outline-none"
+                                    />
+                                </div>
+
+                                <div className="space-y-1">
+                                    <label className="text-xs font-bold text-gray-700 uppercase tracking-wider">Date of Sale</label>
+                                    <input
+                                        type="date"
+                                        required
+                                        value={editTxDate}
+                                        onChange={(e) => setEditTxDate(e.target.value)}
+                                        className="w-full px-3.5 py-2 bg-white border border-gray-200 rounded-xl text-xs font-semibold text-gray-900 focus:border-indigo-500 outline-none"
+                                    />
+                                </div>
+                            </div>
+
+                            {/* 5. Live Calculation Preview */}
+                            <div className="p-3.5 bg-gradient-to-br from-indigo-50/70 to-emerald-50/70 rounded-2xl border border-indigo-100 space-y-2">
+                                <div className="flex items-center justify-between text-xs font-bold text-gray-800">
+                                    <span>Updated Financial Summary:</span>
+                                    <span className="text-[10px] text-emerald-700 font-bold bg-white px-2 py-0.5 rounded-full border border-emerald-100">
+                                        Live Calculation
+                                    </span>
+                                </div>
+                                <div className="grid grid-cols-3 gap-2 text-center text-xs">
+                                    <div className="bg-white p-2 rounded-xl border border-gray-100 shadow-2xs">
+                                        <span className="text-gray-400 block text-[10px] font-medium">Total Sale</span>
+                                        <span className="font-extrabold text-gray-900 text-xs">₦{editLiveTotalAmount.toLocaleString(undefined, { minimumFractionDigits: 2 })}</span>
+                                    </div>
+                                    <div className="bg-white p-2 rounded-xl border border-gray-100 shadow-2xs">
+                                        <span className="text-gray-400 block text-[10px] font-medium">Total Cost</span>
+                                        <span className="font-extrabold text-gray-600 text-xs">₦{editLiveTotalCost.toLocaleString(undefined, { minimumFractionDigits: 2 })}</span>
+                                    </div>
+                                    <div className="bg-white p-2 rounded-xl border border-emerald-200 shadow-2xs">
+                                        <span className="text-emerald-600 block text-[10px] font-bold">Net Profit</span>
+                                        <span className="font-extrabold text-emerald-700 text-xs">₦{editLiveTotalProfit.toLocaleString(undefined, { minimumFractionDigits: 2 })}</span>
+                                    </div>
+                                </div>
+                            </div>
+
+                            {/* Modal Buttons */}
+                            <div className="flex justify-end gap-2.5 pt-2 border-t border-gray-100">
+                                <button
+                                    type="button"
+                                    onClick={() => setEditingTransaction(null)}
+                                    className="px-4 py-2.5 text-xs font-semibold text-gray-600 bg-gray-100 hover:bg-gray-200 rounded-xl transition-colors cursor-pointer"
+                                >
+                                    Cancel
+                                </button>
+                                <button
+                                    type="submit"
+                                    disabled={isSavingTx}
+                                    className="px-5 py-2.5 text-xs font-bold text-white bg-gray-900 hover:bg-gray-800 disabled:opacity-50 rounded-xl shadow-sm transition-all flex items-center gap-1.5 cursor-pointer"
+                                >
+                                    <Pencil className="w-3.5 h-3.5 text-emerald-400" />
+                                    <span>{isSavingTx ? "Saving..." : "Save Transaction Changes"}</span>
+                                </button>
+                            </div>
+                        </form>
                     </div>
                 </div>
             )}

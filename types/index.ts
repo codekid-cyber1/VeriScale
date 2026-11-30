@@ -14,6 +14,8 @@ export interface Product {
     user_id?: string;
     name: string; // e.g. "Rice", "Fabric", "Sugar"
     stock?: number;
+    price?: number;
+    cost_price?: number;
     unit_label?: string;
     variants?: ProductVariant[];
     created_at?: string;
