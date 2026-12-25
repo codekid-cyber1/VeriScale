@@ -2,7 +2,7 @@
 
 import { supabase } from "@/libs/supabase"
 import { Product, ProductVariant, salesTransaction, ProductAnalytics } from "@/types"
-import { useEffect, useState, useMemo, useCallback } from "react"
+import { useEffect, useState, useMemo, useCallback, useRef} from "react"
 import { 
     MoreVertical, 
     Trash2, 
@@ -243,6 +243,7 @@ export default function Dashboard() {
     const [editTxDate, setEditTxDate] = useState<string>('')
     const [isSavingTx, setIsSavingTx] = useState<boolean>(false)
 
+    const loadedUserId = useRef<string | null>(null)
     // Fetch live user data from Supabase
     const fetchData = useCallback(async () => {
         setLoading(true)
@@ -253,6 +254,7 @@ export default function Dashboard() {
             if (userError || !user) {
                 setError("Authentication Required. Please log in to manage your sales dashboard.")
                 setLoading(false)
+                loadedUserId.current = null
                 return
             }
 
@@ -320,22 +322,27 @@ export default function Dashboard() {
     }, [])
 
     useEffect(() => {
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+        const userId = session?.user?.id ?? null
+
+        if (!userId) {
+            loadedUserId.current = null
+            setError("Authentication Required. Please log in to manage your sales dashboard.")
+            setTransactions([])
+            setProducts([])
+            setLoading(false)
+            return
+        }
+
+        // Same person came back to the tab: keep the form
+        if (userId === loadedUserId.current) return
+
+        loadedUserId.current = userId
         fetchData()
+    })
 
-        // Auth state change listener
-        const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
-            if (!session?.user) {
-                setError("Authentication Required. Please log in to manage your sales dashboard.")
-                setTransactions([])
-                setProducts([])
-                setLoading(false)
-            } else {
-                fetchData()
-            }
-        })
-
-        return () => subscription.unsubscribe()
-    }, [fetchData])
+    return () => subscription.unsubscribe()
+}, [fetchData])
 
     // Active selected product and variant references
     const activeProduct = useMemo(() => {
