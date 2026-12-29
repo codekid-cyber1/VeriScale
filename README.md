@@ -1,154 +1,74 @@
-# VeriScale 📈
-> **Growth + Trust Blends** — A modern, high-performance Sales, Analytics, and Inventory Management Dashboard built for scaling businesses.
+# VeriScale
 
-[![Next.js](https://img.shields.io/badge/Next.js-16-black?style=flat-square&logo=next.js)](https://nextjs.org/)
-[![React](https://img.shields.io/badge/React-19-blue?style=flat-square&logo=react)](https://react.dev/)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5-blue?style=flat-square&logo=typescript)](https://www.typescriptlang.org/)
-[![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-v4-38B2AC?style=flat-square&logo=tailwind-css)](https://tailwindcss.com/)
-[![Supabase](https://img.shields.io/badge/Supabase-Auth_%26_DB-3ECF8E?style=flat-square&logo=supabase)](https://supabase.com/)
+VeriScale helps shops that buy in bulk and sell in portions see their real profit and the stock they have left after every sale.
 
----
+**Live app:** https://veri-scale-lac.vercel.app (create an account to use it)
 
-## 🌟 Overview
+## The problem it solves
 
-**VeriScale** is a streamlined business management platform designed to track sales transactions, monitor profit margins, and manage inventory operations seamlessly. Powered by Next.js 16 (App Router), React 19, Tailwind CSS v4, and Supabase, VeriScale delivers an intuitive, fast, and visually refined experience.
+A rice seller buys a bag for ₦80,000, then sells halves, quarters and twelfths at different prices. With a notebook, it is hard to know what each portion cost, how much profit it made, or how many bags remain.
 
----
+If that seller sells a quarter bag for ₦23,000, VeriScale:
 
-## ✨ Features
+- works out the cost: ₦80,000 ÷ 4 = ₦20,000
+- shows the profit: ₦3,000
+- takes 0.25 of a bag out of stock
 
-- **📊 Sales & Analytics Dashboard**: Real-time sales transactions tracking, automated revenue and profit calculation.
-- **⚡ Quick Transaction Recording**: Intuitive form to log sales transactions including item name, unit price, cost price, quantity, and date.
-- **🔐 Secure Authentication**: Full user authentication suite (Sign In, Sign Up, Session Persistence, Secure Logout) powered by Supabase Auth.
-- **🎨 Modern Glassmorphic Interface**: Responsive layout featuring smooth transitions, collapsible navigation sidebar, and custom branded aesthetics.
-- **🛡️ Row Level Security (RLS)**: Enterprise-grade database security with granular policy management via Supabase.
-- **📱 Fully Responsive**: Optimized for desktop, tablet, and mobile workflows.
+## Features
 
----
+- **Record a sale** by product, portion, quantity, price and date. Undo, edit or delete it later, and the stock corrects itself.
+- **Portions for each product**, such as full bag, 1/2, 1/4 or 1/12, plus kilos and packs. Selling twelve 1/12 portions uses up exactly one bag.
+- **Sales and profit** for today, this week, this month, any month or any dates, with a breakdown by product.
+- **Stock**: restock quickly, see the value of the goods you hold, and see products that are running low.
+- **Private accounts**: Row Level Security in the database limits each user to their own records.
 
-## 🛠️ Tech Stack
+Profit here means selling price minus cost price. Other expenses, such as rent and transport, are not included.
 
-- **Framework**: [Next.js 16](https://nextjs.org/) (App Router with Turbopack)
-- **Frontend Library**: [React 19](https://react.dev/)
-- **Language**: [TypeScript](https://www.typescriptlang.org/)
-- **Styling**: [Tailwind CSS v4](https://tailwindcss.com/)
-- **Icons**: [Lucide React](https://lucide.dev/)
-- **Database & Auth**: [Supabase](https://supabase.com/) (`@supabase/supabase-js`)
-- **Fonts**: [Geist Sans & Geist Mono](https://vercel.com/font)
+## Built with
 
----
+Next.js 16, React 19, TypeScript, Tailwind CSS 4 and Supabase (Auth and Postgres).
 
-## 📁 Project Structure
+## Run it on your computer
 
-```text
-├── app/
-│   ├── coming-soon/      # Placeholder for upcoming modules (Suppliers, Reports, etc.)
-│   ├── login/            # Authentication login screen
-│   ├── signup/           # User registration screen
-│   ├── favicon.ico       # Custom VeriScale favicon
-│   ├── icon.svg          # Modern SVG brand icon
-│   ├── globals.css       # Global styles & Tailwind CSS v4 directives
-│   ├── layout.tsx        # Root layout with fonts, metadata, and icon links
-│   └── page.tsx          # Main dashboard entry point
-├── components/
-│   ├── dashboard.tsx     # Primary sales metrics and transaction tracker
-│   ├── leftbar.tsx       # Collapsible sidebar navigation drawer
-│   ├── navbar.tsx        # Top navigation header with search and auth actions
-│   └── rightbox.tsx      # Main content container
-├── libs/
-│   └── supabase.ts       # Supabase client initialization
-├── types/
-│   └── index.ts          # Core TypeScript type definitions
-└── public/               # Static assets & icons
-```
+You need Node.js 22 or newer and a free [Supabase](https://supabase.com) project.
 
----
+1. Download the code and install the packages:
 
-## 🚀 Getting Started
+   ```bash
+   git clone https://github.com/codekid-cyber1/VeriScale.git
+   cd VeriScale
+   npm install
+   ```
 
-### Prerequisites
+2. In the Supabase SQL Editor, run [`supabase/schema.sql`](supabase/schema.sql). It creates the tables and the security rules.
 
-Ensure you have the following installed on your machine:
-- [Node.js](https://nodejs.org/) (version 18.18 or later recommended)
-- `npm`, `pnpm`, or `yarn`
-- A [Supabase](https://supabase.com/) account and project
+3. Create a file named `.env.local`:
 
-### 1. Clone the Repository
+   ```env
+   NEXT_PUBLIC_SUPABASE_URL=your_project_url
+   NEXT_PUBLIC_SUPABASE_ANON_KEY=your_anon_key
+   ```
 
-```bash
-git clone https://github.com/codekid-cyber1/VeriScale.git
-cd VeriScale
-```
+4. Start the app, then open http://localhost:3000:
 
-### 2. Install Dependencies
+   ```bash
+   npm run dev
+   ```
 
-```bash
-npm install
-```
+## Where things are
 
-### 3. Configure Environment Variables
+| Path | What it holds |
+|---|---|
+| `components/dashboard.tsx` | Sales, stock, profit and the portion calculations |
+| `app/login`, `app/signup` | Account pages |
+| `libs/supabase.ts` | Database connection |
+| `supabase/schema.sql` | Tables and Row Level Security rules |
+| `types/index.ts` | Shared TypeScript types |
 
-Create a `.env.local` file in the root directory:
+## Still to come
 
-```env
-NEXT_PUBLIC_SUPABASE_URL=your_supabase_project_url
-NEXT_PUBLIC_SUPABASE_ANON_KEY=your_supabase_anon_key
-```
+The sidebar links for orders, customers, suppliers and reports open a "Coming Soon" page for now.
 
-### 4. Supabase Database Schema
+## Author
 
-Run the full schema located at [`supabase/schema.sql`](supabase/schema.sql) in your Supabase SQL Editor. It sets up `products`, `product_variants`, `transactions`, and strict Row Level Security (RLS) policies:
-
-```sql
--- See supabase/schema.sql for the complete script with RLS & indexes.
--- Supports master stock, multi-unit portions (Bag, 1/2 Bag, etc.), and sales transactions.
-```
-
-### 5. Run Development Server
-
-```bash
-npm run dev
-```
-
-Open [http://localhost:3000](http://localhost:3000) in your browser to view the application.
-
----
-
-## 📜 Available Scripts
-
-| Command | Description |
-| :--- | :--- |
-| `npm run dev` | Starts the Next.js development server with Turbopack |
-| `npm run build` | Compiles the production build |
-| `npm run start` | Runs the built application in production mode |
-| `npm run lint` | Runs ESLint to check for code quality issues |
-
----
-
-## 🗺️ Roadmap
-
-- [x] Sales overview and transaction logging
-- [x] Supabase authentication (Login & Signup)
-- [x] Collapsible sidebar navigation
-- [ ] Stock & inventory management
-- [ ] Supplier orders & logistics tracking
-- [ ] Export reports (CSV, PDF)
-- [ ] Multi-currency support
-
----
-
-## 🤝 Contributing
-
-Contributions are welcome! If you'd like to improve VeriScale:
-
-1. Fork the Project
-2. Create your Feature Branch (`git checkout -b feature/AmazingFeature`)
-3. Commit your Changes (`git commit -m 'Add some AmazingFeature'`)
-4. Push to the Branch (`git push origin feature/AmazingFeature`)
-5. Open a Pull Request
-
----
-
-## 📄 License
-
-Distributed under the MIT License. See `LICENSE` for more information.
+Built by [Abdulmujeeb Awodi](https://codekid-dev.vercel.app), a front-end developer with a finance background.
