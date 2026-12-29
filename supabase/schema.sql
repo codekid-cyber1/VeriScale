@@ -11,9 +11,15 @@ create table if not exists public.products (
     user_id uuid references auth.users(id) on delete cascade not null,
     name text not null,
     stock numeric not null default 0,
+    cost_price numeric not null default 0,
+    price numeric not null default 0,
     unit_label text default 'Units',
     created_at timestamp with time zone default timezone('utc'::text, now()) not null
 );
+
+-- If table already existed, add new columns if missing
+alter table public.products add column if not exists cost_price numeric not null default 0;
+alter table public.products add column if not exists price numeric not null default 0;
 
 -- Enable RLS for Products
 alter table public.products enable row level security;

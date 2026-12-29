@@ -2,36 +2,8 @@
 
 import { supabase } from "@/libs/supabase"
 import { Product, ProductVariant, salesTransaction, ProductAnalytics } from "@/types"
-import { useEffect, useState, useMemo, useCallback, useRef} from "react"
-import { 
-    MoreVertical, 
-    Trash2, 
-    Plus, 
-    Pencil,
-    ChevronDown, 
-    ChevronUp, 
-    Calculator, 
-    AlertCircle, 
-    CheckCircle2, 
-    X, 
-    TrendingUp, 
-    DollarSign, 
-    ShoppingBag, 
-    Boxes,
-    Calendar,
-    Filter,
-    RotateCcw,
-    ChevronLeft,
-    ChevronRight,
-    CalendarRange,
-    PackagePlus,
-    Archive,
-    Check,
-    AlertTriangle,
-    Layers,
-    Warehouse,
-    Tag
-} from "lucide-react"
+import { useEffect, useState, useMemo, useCallback, useRef, type ReactNode } from "react"
+import { ChevronLeft, ChevronRight, Plus, Trash2, X } from "lucide-react"
 import Link from "next/link"
 
 // Helper to extract local YYYY-MM-DD from any date string or Date object
@@ -44,14 +16,14 @@ function getLocalDateString(dateInput: string | Date): string {
     return `${year}-${month}-${day}`
 }
 
-// Format friendly date like "Oct 19, 2026"
+// Format friendly date like "19 Oct 2026"
 function formatFriendlyDate(dateStr: string): string {
     if (!dateStr) return ''
     const parts = dateStr.split('-').map(Number)
     if (parts.length !== 3 || parts.some(isNaN)) return dateStr
     const [y, m, d] = parts
     const date = new Date(y, m - 1, d)
-    return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
+    return date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })
 }
 
 // Format friendly month like "October 2026"
@@ -89,6 +61,19 @@ export function getUnitMultiplier(unitName: string): number {
     return 1.0
 }
 
+// Keep stock precise, so selling twelve 1/12 bags uses up exactly one bag.
+// Tiny leftovers from repeating decimals are snapped to the nearest 0.01, and stock never goes below zero.
+export function normalizeStock(value: number): number {
+    const nearestCent = Math.round(value * 100) / 100
+    const precise = Math.abs(value - nearestCent) < 0.000001 ? nearestCent : Math.round(value * 1e8) / 1e8
+    return Math.max(0, precise)
+}
+
+// Show stock with at most 2 decimals (e.g. 0.91666667 -> "0.92"). For display only, never for calculations.
+export function formatStock(value: number | undefined): string {
+    return (value ?? 0).toLocaleString('en-US', { maximumFractionDigits: 2 })
+}
+
 // Helper to generate a human-readable explanation of how the cost is divided
 export function getUnitPortionLabel(unitName: string): string {
     if (!unitName) return ''
@@ -115,6 +100,55 @@ export function getUnitPortionLabel(unitName: string): string {
     if (mult === 1) return 'Full Cost'
     return `${(mult * 100).toFixed(1)}% of full cost`
 }
+
+// Money, e.g. "₦6,666.67" or "−₦500"
+function naira(amount: number): string {
+    return `${amount < 0 ? '−' : ''}₦${Math.abs(amount).toLocaleString('en-NG', { maximumFractionDigits: 2 })}`
+}
+
+// Cost of one portion, e.g. a 1/4 bag of an ₦80,000 bag is ₦20,000
+function getPortionCost(product: Product | null, unitName: string): number {
+    return Math.round((product?.cost_price || 0) * getUnitMultiplier(unitName) * 100) / 100
+}
+
+// The word all of a product's portions share ("Full Bag", "1/2 Bag" -> "bag"), or null if they differ
+function getSharedUnit(product: Product | null): string | null {
+    const lastWords = (product?.variants || []).map(v => v.unit_name.trim().split(/\s+/).pop()?.toLowerCase() || '')
+    const first = lastWords[0]
+    return first && /^[a-z]+$/.test(first) && lastWords.every(w => w === first) ? first : null
+}
+
+// Stock with its unit, e.g. "11.92 bags"
+function describeStock(product: Product | null, amount: number | undefined): string {
+    const unit = getSharedUnit(product) || 'unit'
+    const isSingular = formatStock(amount) === '1' || unit === 'kg'
+    return `${formatStock(amount)} ${unit}${isSingular ? '' : 's'}`
+}
+
+// What was sold, e.g. "Rice, 1/12 bag × 2"
+function describeSale(items: string): string {
+    const { productName, portionName, quantity } = parseTransactionItems(items)
+    return `${productName}${portionName ? `, ${portionName.toLowerCase()}` : ''}${quantity !== 1 ? ` × ${quantity}` : ''}`
+}
+
+// When it was sold. Older sales were saved without a real time (exactly midnight UTC), so only their date is shown.
+function describeWhen(dateInput: string): string {
+    const d = new Date(dateInput)
+    if (isNaN(d.getTime())) return ''
+    const hasTime = !(d.getUTCHours() === 0 && d.getUTCMinutes() === 0 && d.getUTCSeconds() === 0)
+    const time = d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
+    if (getLocalDateString(d) === getLocalDateString(new Date())) return hasTime ? time : 'Today'
+    return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: d.getFullYear() === new Date().getFullYear() ? undefined : 'numeric' })
+}
+
+// Sales made today keep the real time. Sales entered for another day are saved at noon on that day.
+function toSaleTimestamp(localDate: string): string {
+    if (!localDate || localDate === getLocalDateString(new Date())) return new Date().toISOString()
+    return new Date(`${localDate}T12:00:00`).toISOString()
+}
+
+type Notice = { text: string; tone: 'success' | 'error' }
+type UndoableSale = { transactionId: string; productId: string; stockUsed: number }
 
 // Helper to parse product name, portion name, and quantity from transaction items string
 export function parseTransactionItems(itemsStr: string): { productName: string; portionName: string; quantity: number } {
@@ -180,18 +214,32 @@ export default function Dashboard() {
     const [selectedProductId, setSelectedProductId] = useState<string>('')
     const [selectedVariantId, setSelectedVariantId] = useState<string>('')
     const [sellingPrice, setSellingPrice] = useState<number | ''>('')
-    const [costPrice, setCostPrice] = useState<number | ''>('')
     const [quantity, setQuantity] = useState<number | ''>(1)
-    const [transactionDate, setTransactionDate] = useState<string>(new Date().toISOString().split('T')[0])
+    const [transactionDate, setTransactionDate] = useState<string>('') // empty means today
     const [isSubmitting, setIsSubmitting] = useState<boolean>(false)
-    const [activeDropdown, setActiveDropdown] = useState<{ type: 'transaction', id: string } | null>(null)
+    const [showAllSales, setShowAllSales] = useState<boolean>(false)
 
-    // Breakdown Accordion States for Metric Cards
-    const [showRevenueBreakdown, setShowRevenueBreakdown] = useState<boolean>(false)
-    const [showProfitBreakdown, setShowProfitBreakdown] = useState<boolean>(false)
+    // Messages and undo
+    const [notice, setNotice] = useState<Notice | null>(null)
+    const [undoableSale, setUndoableSale] = useState<UndoableSale | null>(null)
+
+    function notify(text: string, tone: Notice['tone'] = 'success') {
+        setUndoableSale(null)
+        setNotice({ text, tone })
+    }
+
+    // Success messages clear themselves; errors stay until closed
+    useEffect(() => {
+        if (!notice || notice.tone === 'error') return
+        const timer = setTimeout(() => {
+            setNotice(null)
+            setUndoableSale(null)
+        }, 10000)
+        return () => clearTimeout(timer)
+    }, [notice])
 
     // Date Filtering & Sequence State
-    const [dateFilterType, setDateFilterType] = useState<DateFilterType>('all')
+    const [dateFilterType, setDateFilterType] = useState<DateFilterType>('today')
     const [startDate, setStartDate] = useState<string>('')
     const [endDate, setEndDate] = useState<string>('')
     const [selectedMonth, setSelectedMonth] = useState<string>(() => {
@@ -205,18 +253,6 @@ export default function Dashboard() {
         const newMonth = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
         setSelectedMonth(newMonth)
         setDateFilterType('by_month')
-    }
-
-    const setTodayMonth = () => {
-        const d = new Date()
-        setSelectedMonth(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`)
-        setDateFilterType('by_month')
-    }
-
-    const resetFilter = () => {
-        setDateFilterType('all')
-        setStartDate('')
-        setEndDate('')
     }
 
     // Modal State for Products & Stock (Cost Price and Quantity Bought)
@@ -289,28 +325,17 @@ export default function Dashboard() {
                 const formattedProducts: Product[] = dbProducts.map(parseProductRecord)
                 setProducts(formattedProducts)
                 
-                // Auto-select first product & calculate cost price based on its unit portion
+                // Auto-select the first product
                 const firstProd = formattedProducts[0]
                 setSelectedProductId(firstProd.id)
+                setSelectedVariantId(firstProd.variants?.[0]?.id || '')
                 setSellingPrice('') // The seller enters the selling price themselves
-                
-                if (firstProd.variants && firstProd.variants.length > 0) {
-                    const firstVar = firstProd.variants[0]
-                    setSelectedVariantId(firstVar.id)
-                    const multiplier = getUnitMultiplier(firstVar.unit_name)
-                    const calculatedCost = Math.round((firstProd.cost_price || 0) * multiplier * 100) / 100
-                    setCostPrice(calculatedCost > 0 ? calculatedCost : '')
-                } else {
-                    setSelectedVariantId('')
-                    setCostPrice(firstProd.cost_price && firstProd.cost_price > 0 ? firstProd.cost_price : '')
-                }
             } else {
                 // User has no products yet
                 setProducts([])
                 setSelectedProductId('')
                 setSelectedVariantId('')
                 setSellingPrice('')
-                setCostPrice('')
             }
 
         } catch (err: any) {
@@ -354,58 +379,37 @@ export default function Dashboard() {
         return activeProduct.variants.find(v => v.id === selectedVariantId) || activeProduct.variants[0] || null
     }, [activeProduct, selectedVariantId])
 
-    // When product selection changes, select its first variant and divide cost price accordingly
+    // When the product changes, select its first portion
     function handleProductChange(newProdId: string) {
-        if (newProdId === '__ADD_NEW__') {
-            handleOpenCreateModal()
-            return
-        }
         setSelectedProductId(newProdId)
-        setSellingPrice('') // Seller inputs selling price per sale
-
-        const prod = products.find(p => p.id === newProdId)
-        if (prod) {
-            if (prod.variants && prod.variants.length > 0) {
-                const firstVar = prod.variants[0]
-                setSelectedVariantId(firstVar.id)
-                // When "1/2 Bag" or "1/4 Bag" is selected, divide the cost price!
-                const multiplier = getUnitMultiplier(firstVar.unit_name)
-                const calculatedCost = Math.round((prod.cost_price || 0) * multiplier * 100) / 100
-                setCostPrice(calculatedCost > 0 ? calculatedCost : '')
-            } else {
-                setSelectedVariantId('')
-                setCostPrice(prod.cost_price && prod.cost_price > 0 ? prod.cost_price : '')
-            }
-        } else {
-            setSelectedVariantId('')
-            setSellingPrice('')
-            setCostPrice('')
-        }
+        setSelectedVariantId(products.find(p => p.id === newProdId)?.variants?.[0]?.id || '')
+        setSellingPrice('')
     }
 
-    // When unit/portion changes (e.g. Full Bag -> 1/2 Bag -> 1/4 Bag), divide the cost price automatically!
+    // When the portion changes, the old selling price no longer applies
     function handleVariantChange(newVarId: string) {
         setSelectedVariantId(newVarId)
-        if (!activeProduct) return
-
-        const variant = activeProduct.variants?.find(v => v.id === newVarId)
-        if (variant) {
-            const multiplier = getUnitMultiplier(variant.unit_name)
-            // e.g. Full Bag (mult = 1) -> stays the same
-            // e.g. 1/2 Bag (mult = 0.5) -> divides cost by 2
-            // e.g. 1/4 Bag (mult = 0.25) -> divides cost by 4
-            const calculatedCost = Math.round((activeProduct.cost_price || 0) * multiplier * 100) / 100
-            setCostPrice(calculatedCost > 0 ? calculatedCost : '')
-        }
+        setSellingPrice('')
     }
 
-    // Modal open handlers
+    // Dialogs
+    function closeProductDialog() {
+        setIsProductModalOpen(false)
+        setEditingProduct(null)
+    }
+
+    function closeRestockDialog() {
+        setRestockProduct(null)
+        setRestockQuantity('')
+    }
+
     async function handleOpenCreateModal() {
         const { data: { user } } = await supabase.auth.getUser()
         if (!user) {
             setError("Authentication Required. Please log in to add products.")
             return
         }
+        setNotice(null)
         setEditingProduct(null)
         setNewProductName('')
         setNewCostPrice('')
@@ -420,10 +424,11 @@ export default function Dashboard() {
             setError("Authentication Required. Please log in to edit products.")
             return
         }
+        setNotice(null)
         setEditingProduct(prod)
         setNewProductName(prod.name)
         setNewCostPrice(prod.cost_price !== undefined ? prod.cost_price : '')
-        setNewStock(prod.stock !== undefined ? prod.stock : '')
+        setNewStock(prod.stock !== undefined ? Math.round(prod.stock * 100) / 100 : '')
         const existingUnits = prod.variants && prod.variants.length > 0 
             ? prod.variants.map(v => v.unit_name) 
             : ['Full Bag', '1/2 Bag', '1/4 Bag', '2/12 bag', '1/12 Bag']
@@ -432,6 +437,7 @@ export default function Dashboard() {
     }
 
     function handleOpenRestockModal(prod: Product) {
+        setNotice(null)
         setRestockProduct(prod)
         setRestockQuantity('')
     }
@@ -455,6 +461,7 @@ export default function Dashboard() {
     const editLiveTotalProfit = Math.round((editLiveTotalAmount - editLiveTotalCost) * 100) / 100
 
     function handleOpenEditTransaction(tx: salesTransaction) {
+        setNotice(null)
         setEditingTransaction(tx)
         const parsed = parseTransactionItems(tx.items)
 
@@ -487,7 +494,7 @@ export default function Dashboard() {
         const unitSell = Math.round((tx.totalAmount / parsedQty) * 100) / 100
         setEditTxSellingPrice(unitSell > 0 ? unitSell : '')
 
-        const txDateStr = getLocalDateString(tx.date) || new Date().toISOString().split('T')[0]
+        const txDateStr = getLocalDateString(tx.date) || getLocalDateString(new Date())
         setEditTxDate(txDateStr)
     }
 
@@ -529,17 +536,17 @@ export default function Dashboard() {
         }
 
         if (!activeEditProduct || !activeEditVariant) {
-            alert('Please select a valid product and portion unit.')
+            notify('Please select a valid product and portion unit.', 'error')
             return
         }
 
         if (editTxSellingPrice === '' || editLiveSellPrice <= 0) {
-            alert('Please enter a valid selling price.')
+            notify('Please enter a valid selling price.', 'error')
             return
         }
 
         if (editLiveQty <= 0) {
-            alert('Please specify a quantity greater than zero.')
+            notify('Enter how many you sold.', 'error')
             return
         }
 
@@ -569,7 +576,7 @@ export default function Dashboard() {
             if (oldProduct && oldProduct.id === activeEditProduct.id) {
                 // Same product: net stock difference (restores old, deducts new)
                 const stockDifference = oldStockUsed - newStockUsed
-                const updatedStock = Math.max(0, Math.round(((activeEditProduct.stock || 0) + stockDifference) * 100) / 100)
+                const updatedStock = normalizeStock((activeEditProduct.stock || 0) + stockDifference)
 
                 await supabase
                     .from('products')
@@ -581,7 +588,7 @@ export default function Dashboard() {
                 // Product changed!
                 // Restore stock to old product if it exists
                 if (oldProduct) {
-                    const restoredOldStock = Math.round(((oldProduct.stock || 0) + oldStockUsed) * 100) / 100
+                    const restoredOldStock = normalizeStock((oldProduct.stock || 0) + oldStockUsed)
                     await supabase
                         .from('products')
                         .update({ stock: restoredOldStock })
@@ -591,7 +598,7 @@ export default function Dashboard() {
                 }
 
                 // Deduct stock from new product
-                const newProductStock = Math.max(0, Math.round(((activeEditProduct.stock || 0) - newStockUsed) * 100) / 100)
+                const newProductStock = normalizeStock((activeEditProduct.stock || 0) - newStockUsed)
                 await supabase
                     .from('products')
                     .update({ stock: newProductStock })
@@ -624,10 +631,10 @@ export default function Dashboard() {
             } : t))
 
             setEditingTransaction(null)
-            alert('Transaction record updated successfully!')
+            notify('Sale updated.')
         } catch (err: any) {
             console.error('Update transaction error:', err)
-            alert(err.message || 'Failed to update transaction.')
+            notify(err.message || 'Failed to update transaction.', 'error')
         } finally {
             setIsSavingTx(false)
         }
@@ -641,7 +648,7 @@ export default function Dashboard() {
             return
         }
 
-        if (!confirm(`Are you sure you want to delete "${prodName}" and all its defined units?`)) return
+        if (!confirm(`Delete "${prodName}"? Its past sales will stay in your records.`)) return
         try {
             const { error: delError } = await supabase.from('products').delete().eq('id', prodId)
             if (delError) throw delError
@@ -666,19 +673,24 @@ export default function Dashboard() {
                 return remaining
             })
 
-            alert(`"${prodName}" deleted successfully.`)
+            notify(`${prodName} deleted.`)
         } catch (err: any) {
             console.error('Delete product error:', err)
-            alert(err.message || `Failed to delete "${prodName}".`)
+            notify(err.message || `Failed to delete "${prodName}".`, 'error')
         }
     }
 
     // Live Calculations
     const qty = typeof quantity === 'number' ? quantity : (Number(quantity) || 0)
     const sellPrice = typeof sellingPrice === 'number' ? sellingPrice : (Number(sellingPrice) || 0)
-    const buyPrice = typeof costPrice === 'number' ? costPrice : (Number(costPrice) || 0)
+    const buyPrice = getPortionCost(activeProduct, activeVariant?.unit_name || '')
+
+    const stockAfterSale = activeProduct
+        ? (activeProduct.stock ?? 0) - qty * getUnitMultiplier(activeVariant?.unit_name || '')
+        : 0
 
     const liveTotalAmount = Math.round(qty * sellPrice * 100) / 100
+    const liveTotalCost = Math.round(qty * buyPrice * 100) / 100
     const liveTotalProfit = Math.round(qty * (sellPrice - buyPrice) * 100) / 100
 
     // Effective Date Filter Resolution
@@ -687,7 +699,7 @@ export default function Dashboard() {
         const todayStr = getLocalDateString(today)
 
         if (dateFilterType === 'all') {
-            return { effectiveStartDate: null, effectiveEndDate: null, filterLabel: 'All Time' }
+            return { effectiveStartDate: null, effectiveEndDate: null, filterLabel: 'All time' }
         }
 
         if (dateFilterType === 'today') {
@@ -707,7 +719,7 @@ export default function Dashboard() {
             return {
                 effectiveStartDate: mondayStr,
                 effectiveEndDate: todayStr,
-                filterLabel: `This Week (${formatFriendlyDate(mondayStr)} – ${formatFriendlyDate(todayStr)})`
+                filterLabel: `This week, from ${formatFriendlyDate(mondayStr)}`
             }
         }
 
@@ -720,7 +732,7 @@ export default function Dashboard() {
             return {
                 effectiveStartDate: firstDayStr,
                 effectiveEndDate: lastDayStr,
-                filterLabel: `This Month (${today.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })})`
+                filterLabel: today.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })
             }
         }
 
@@ -734,12 +746,12 @@ export default function Dashboard() {
             return {
                 effectiveStartDate: firstDayStr,
                 effectiveEndDate: lastDayStr,
-                filterLabel: `Last Month (${mDate.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })})`
+                filterLabel: mDate.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })
             }
         }
 
         if (dateFilterType === 'by_month') {
-            if (!selectedMonth) return { effectiveStartDate: null, effectiveEndDate: null, filterLabel: 'Select Month' }
+            if (!selectedMonth) return { effectiveStartDate: null, effectiveEndDate: null, filterLabel: 'Choose a month' }
             const [y, m] = selectedMonth.split('-').map(Number)
             const firstDayStr = `${y}-${String(m).padStart(2, '0')}-01`
             const lastDay = new Date(y, m, 0).getDate()
@@ -752,7 +764,7 @@ export default function Dashboard() {
         }
 
         if (dateFilterType === 'custom') {
-            let label = 'Custom Range'
+            let label = 'Choose dates'
             if (startDate && endDate) {
                 label = `${formatFriendlyDate(startDate)} – ${formatFriendlyDate(endDate)}`
             } else if (startDate) {
@@ -767,10 +779,8 @@ export default function Dashboard() {
             }
         }
 
-        return { effectiveStartDate: null, effectiveEndDate: null, filterLabel: 'All Time' }
+        return { effectiveStartDate: null, effectiveEndDate: null, filterLabel: 'All time' }
     }, [dateFilterType, startDate, endDate, selectedMonth])
-
-    const isFilterActive = dateFilterType !== 'all'
 
     // Filtered Transactions
     const filteredTransactions = useMemo(() => {
@@ -791,9 +801,7 @@ export default function Dashboard() {
     const totalProfit = useMemo(() => filteredTransactions.reduce((acc, t) => acc + t.totalProfit, 0), [filteredTransactions])
     const totalSalesCount = filteredTransactions.length
 
-    // All-time totals for reference and comparison
-    const allTimeRevenue = useMemo(() => transactions.reduce((acc, t) => acc + t.totalAmount, 0), [transactions])
-    const allTimeProfit = useMemo(() => transactions.reduce((acc, t) => acc + t.totalProfit, 0), [transactions])
+    // All-time sales, to tell "no sales yet" from "no sales in this period"
     const allTimeSalesCount = transactions.length
 
     // Per-Product Analytics Breakdown (calculated for the filtered period)
@@ -843,20 +851,10 @@ export default function Dashboard() {
     }, [products, filteredTransactions, totalRevenue, totalProfit])
 
     // Inventory summary metrics
-    const totalInventoryPieces = useMemo(() => {
-        return products.reduce((acc, p) => acc + (Number(p.stock) || 0), 0)
-    }, [products])
-
     const totalInventoryCapital = useMemo(() => {
         return products.reduce((acc, p) => acc + ((Number(p.stock) || 0) * (Number(p.cost_price) || 0)), 0)
     }, [products])
 
-    const lowStockCount = useMemo(() => {
-        return products.filter(p => (Number(p.stock) || 0) <= 5).length
-    }, [products])
-
-    // Quick Preset Quantity Helpers
-    const presetQuantities = [1, 2, 3, 5, 10]
 
     // Delete Transaction (with automatic stock restoration accounting for portions)
     async function deleteTransaction(id: string) {
@@ -867,7 +865,7 @@ export default function Dashboard() {
         }
 
         const txToDelete = transactions.find(t => t.id === id)
-        if (!confirm('Are you sure you want to delete this transaction?')) return
+        if (!confirm('Delete this sale and put its stock back?')) return
 
         try {
             const parsedId = isNaN(Number(id)) ? id : Number(id)
@@ -887,20 +885,20 @@ export default function Dashboard() {
                     if (targetProduct && soldQty > 0) {
                         const multiplier = getUnitMultiplier(portionName)
                         const stockToRestore = soldQty * multiplier
-                        const restoredStock = Math.round(((targetProduct.stock || 0) + stockToRestore) * 100) / 100
+                        const restoredStock = normalizeStock((targetProduct.stock || 0) + stockToRestore)
                         
                         await supabase.from('products').update({ stock: restoredStock }).eq('id', targetProduct.id)
                         setProducts(prev => prev.map(p => p.id === targetProduct.id ? { ...p, stock: restoredStock } : p))
-                        restoredMsg = ` (Restored ${stockToRestore} unit(s) to "${targetProduct.name}")`
+                        restoredMsg = ` ${describeStock(targetProduct, stockToRestore)} put back into stock.`
                     }
                 }
             }
 
             setTransactions(prev => prev.filter(t => t.id !== id))
-            alert(`Transaction deleted successfully.${restoredMsg}`)
+            notify(`Sale deleted.${restoredMsg}`)
         } catch (err: any) {
             console.error('Delete transaction error:', err)
-            alert(err.message || 'Failed to delete transaction.')
+            notify(err.message || 'Failed to delete transaction.', 'error')
         }
     }
 
@@ -915,17 +913,17 @@ export default function Dashboard() {
         }
 
         if (!activeProduct || !activeVariant) {
-            alert('Please select a valid product and portion unit.')
+            notify('Please select a valid product and portion unit.', 'error')
             return
         }
 
         if (sellingPrice === '' || sellPrice <= 0) {
-            alert('Please enter a valid selling price for this sale.')
+            notify('Enter the selling price first.', 'error')
             return
         }
 
         if (qty <= 0) {
-            alert('Please specify a quantity greater than zero.')
+            notify('Enter how many you sold.', 'error')
             return
         }
 
@@ -934,24 +932,16 @@ export default function Dashboard() {
         const stockToDeduct = qty * portionMultiplier
         const currentStock = Number(activeProduct.stock) || 0
 
-        // Inventory Stock Warning Check
-        if (currentStock <= 0) {
-            const proceed = confirm(`Notice: "${activeProduct.name}" is currently OUT OF STOCK (0 units in stock). Do you still want to proceed with recording this sale?`)
-            if (!proceed) return
-        } else if (stockToDeduct > currentStock) {
-            const proceed = confirm(`Notice: You are selling ${stockToDeduct} unit equivalent(s), but only have ${currentStock} unit(s) in stock. Do you want to proceed and reduce the stock?`)
-            if (!proceed) return
-        }
-
         setIsSubmitting(true)
 
         try {
             const itemsString = `${activeProduct.name} (${activeVariant.unit_name}): ${qty}`
+            const saleTimestamp = toSaleTimestamp(transactionDate)
 
             // Insert strictly into available columns: user_id, date, items, total_amount, total_profit
             const payload: any = {
                 user_id: user.id,
-                date: new Date(transactionDate).toISOString(),
+                date: saleTimestamp,
                 items: itemsString,
                 total_amount: liveTotalAmount,
                 total_profit: liveTotalProfit,
@@ -961,7 +951,7 @@ export default function Dashboard() {
             if (txError) throw txError
 
             // Automatically decrement product stock in Supabase!
-            const newRemainingStock = Math.max(0, Math.round((currentStock - stockToDeduct) * 100) / 100)
+            const newRemainingStock = normalizeStock(currentStock - stockToDeduct)
             const { error: stockErr } = await supabase
                 .from('products')
                 .update({ stock: newRemainingStock })
@@ -972,13 +962,15 @@ export default function Dashboard() {
             }
 
             // Update local products state with the reduced stock
-            setProducts(prev => prev.map(p => p.id === activeProduct.id ? { ...p, stock: newRemainingStock } : p))
+            if (!stockErr) {
+                setProducts(prev => prev.map(p => p.id === activeProduct.id ? { ...p, stock: newRemainingStock } : p))
+            }
 
             const newTxId = data && data[0] ? String(data[0].id) : Math.random().toString()
 
             const newTx: salesTransaction = {
                 id: newTxId,
-                date: new Date(transactionDate).toISOString(),
+                date: saleTimestamp,
                 items: itemsString,
                 totalAmount: liveTotalAmount,
                 totalProfit: liveTotalProfit,
@@ -989,14 +981,49 @@ export default function Dashboard() {
             // Reset inputs for next sale: reset quantity to 1, clear selling price for seller to enter on next sale
             setQuantity(1)
             setSellingPrice('')
-            // Keep the cost price calculated for this portion
 
-            alert(`Sale recorded! Sold ${qty} × ${activeVariant.unit_name} of ${activeProduct.name}. Remaining stock: ${newRemainingStock} units.`)
+            if (stockErr) {
+                notify(`Sale recorded, but the stock of ${activeProduct.name} could not be updated. Please correct it under Stock.`, 'error')
+            } else {
+                notify(`Sale recorded: ${describeSale(itemsString)}.`)
+                if (data?.[0]) {
+                    setUndoableSale({ transactionId: newTxId, productId: activeProduct.id, stockUsed: currentStock - newRemainingStock })
+                }
+            }
         } catch (err: any) {
             console.error('Record sale error:', err)
-            alert(err.message || 'Failed to record sale.')
+            notify(err.message || 'Failed to record sale.', 'error')
         } finally {
             setIsSubmitting(false)
+        }
+    }
+
+    // Undo the sale that was just recorded and put back exactly the stock it used
+    async function handleUndoSale() {
+        if (!undoableSale) return
+        const { transactionId, productId, stockUsed } = undoableSale
+        setUndoableSale(null)
+
+        try {
+            const parsedId = isNaN(Number(transactionId)) ? transactionId : Number(transactionId)
+            const { error: delError } = await supabase.from('transactions').delete().eq('id', parsedId)
+            if (delError) throw delError
+            setTransactions(prev => prev.filter(t => t.id !== transactionId))
+
+            const product = products.find(p => p.id === productId)
+            if (product) {
+                const restoredStock = normalizeStock((product.stock || 0) + stockUsed)
+                const { error: stockErr } = await supabase.from('products').update({ stock: restoredStock }).eq('id', productId)
+                if (stockErr) {
+                    notify(`Sale removed, but the stock of ${product.name} could not be put back. Please correct it under Stock.`, 'error')
+                    return
+                }
+                setProducts(prev => prev.map(p => p.id === productId ? { ...p, stock: restoredStock } : p))
+            }
+            notify('Sale removed and stock put back.')
+        } catch (err: any) {
+            console.error('Undo sale error:', err)
+            notify(err.message || 'The sale could not be undone.', 'error')
         }
     }
 
@@ -1006,14 +1033,14 @@ export default function Dashboard() {
         if (!restockProduct) return
         const additional = Number(restockQuantity)
         if (isNaN(additional) || additional <= 0) {
-            alert('Please enter a valid number of units/pieces to add.')
+            notify('Please enter a valid number of units/pieces to add.', 'error')
             return
         }
 
         setIsRestocking(true)
         try {
             const currentStock = Number(restockProduct.stock) || 0
-            const updatedStock = Math.round((currentStock + additional) * 100) / 100
+            const updatedStock = normalizeStock(currentStock + additional)
 
             const { error: restockErr } = await supabase
                 .from('products')
@@ -1023,12 +1050,12 @@ export default function Dashboard() {
             if (restockErr) throw restockErr
 
             setProducts(prev => prev.map(p => p.id === restockProduct.id ? { ...p, stock: updatedStock } : p))
-            alert(`Added ${additional} unit(s) to "${restockProduct.name}". New stock: ${updatedStock} units!`)
+            notify(`${restockProduct.name} restocked. You now have ${describeStock(restockProduct, updatedStock)}.`)
             setRestockProduct(null)
             setRestockQuantity('')
         } catch (err: any) {
             console.error('Restock error:', err)
-            alert(err.message || 'Failed to update stock.')
+            notify(err.message || 'Failed to update stock.', 'error')
         } finally {
             setIsRestocking(false)
         }
@@ -1051,7 +1078,7 @@ export default function Dashboard() {
 
     function removeUnitRow(index: number) {
         if (unitNames.length <= 1) {
-            alert('A product must have at least one unit/portion.')
+            notify('A product must have at least one unit/portion.', 'error')
             return
         }
         setUnitNames(prev => prev.filter((_, i) => i !== index))
@@ -1073,18 +1100,20 @@ export default function Dashboard() {
         }
 
         if (!newProductName.trim()) {
-            alert('Please enter a product name (e.g. Rice, Fabric, Sugar).')
+            notify('Please enter a product name (e.g. Rice, Fabric, Sugar).', 'error')
             return
         }
 
         const validUnits = unitNames.map(u => u.trim()).filter(u => u !== '')
         if (validUnits.length === 0) {
-            alert('Please enter at least one unit or portion name.')
+            notify('Please enter at least one unit or portion name.', 'error')
             return
         }
 
         const costPriceVal = Number(newCostPrice) || 0
-        const stockVal = Number(newStock) || 0
+        // The form shows stock to 2 decimals. If it wasn't changed, keep the exact amount.
+        const isStockUnchanged = editingProduct && Number(newStock) === Math.round((editingProduct.stock || 0) * 100) / 100
+        const stockVal = isStockUnchanged ? (editingProduct.stock || 0) : (Number(newStock) || 0)
 
         setIsSavingProduct(true)
 
@@ -1133,13 +1162,7 @@ export default function Dashboard() {
                     return p
                 }))
 
-                if (selectedProductId === targetId) {
-                    const activeUnitName = updatedVariants.find(v => v.id === selectedVariantId)?.unit_name || updatedVariants[0]?.unit_name || ''
-                    const mult = getUnitMultiplier(activeUnitName)
-                    setCostPrice(Math.round(costPriceVal * mult * 100) / 100)
-                }
-
-                alert(`"${newProductName.trim()}" updated successfully!`)
+                notify(`${newProductName.trim()} updated.`)
             } else {
                 // CREATE NEW PRODUCT
                 const { data: prodData, error: prodErr } = await supabase
@@ -1184,16 +1207,9 @@ export default function Dashboard() {
                 setSelectedProductId(createdProductId)
                 setSellingPrice('')
                 
-                if (createdVariants.length > 0) {
-                    setSelectedVariantId(createdVariants[0].id)
-                    const mult = getUnitMultiplier(createdVariants[0].unit_name)
-                    setCostPrice(Math.round(costPriceVal * mult * 100) / 100)
-                } else {
-                    setSelectedVariantId('')
-                    setCostPrice(costPriceVal > 0 ? costPriceVal : '')
-                }
+                setSelectedVariantId(createdVariants[0]?.id || '')
 
-                alert(`"${newProductObj.name}" added successfully with ${stockVal} units in stock!`)
+                notify(`${newProductObj.name} added with ${describeStock(newProductObj, stockVal)}.`)
             }
 
             // Close modal & reset form
@@ -1205,7 +1221,7 @@ export default function Dashboard() {
             setUnitNames(['Full Bag', '1/2 Bag', '1/4 Bag', '2/12 bag', '1/12 Bag'])
         } catch (err: any) {
             console.error('Failed to save product:', err)
-            alert(err.message || 'Failed to save product.')
+            notify(err.message || 'Failed to save product.', 'error')
         } finally {
             setIsSavingProduct(false)
         }
@@ -1213,1487 +1229,478 @@ export default function Dashboard() {
 
     if (loading) {
         return (
-            <div className="bg-[#FBFBFB] p-4 md:p-8 font-sans w-full">
-                <div className="max-w-7xl mx-auto space-y-6 md:space-y-8 animate-pulse">
-                    <div className="flex justify-between items-center">
-                        <div className="h-8 bg-gray-200 rounded-md w-48 md:w-64"></div>
-                        <div className="h-10 bg-gray-200 rounded-xl w-36"></div>
-                    </div>
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4 md:gap-6">
-                        <div className="h-28 bg-white rounded-xl shadow-sm border border-gray-200"></div>
-                        <div className="h-28 bg-white rounded-xl shadow-sm border border-gray-200"></div>
-                        <div className="h-28 bg-white rounded-xl shadow-sm border border-gray-200"></div>
-                    </div>
-                    <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-                        <div className="h-96 bg-white rounded-xl shadow-sm border border-gray-200"></div>
-                        <div className="lg:col-span-2 h-96 bg-white rounded-xl shadow-sm border border-gray-200"></div>
-                    </div>
+            <div className="mx-auto max-w-[1200px] space-y-6 px-4 py-7 sm:px-6" role="status">
+                <span className="sr-only">Loading your records</span>
+                <div className="h-8 w-56 rounded-lg bg-[#E1E5EC] motion-safe:animate-pulse" />
+                <div className="h-28 rounded-xl border border-[#E1E5EC] bg-white motion-safe:animate-pulse" />
+                <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.45fr)]">
+                    <div className="h-[480px] rounded-xl border border-[#E1E5EC] bg-white motion-safe:animate-pulse" />
+                    <div className="h-[480px] rounded-xl border border-[#E1E5EC] bg-white motion-safe:animate-pulse" />
                 </div>
             </div>
         )
     }
 
     if (error) {
-        const isAuthError = error.toLowerCase().includes('log in') || error.toLowerCase().includes('login') || error.toLowerCase().includes('session') || error.toLowerCase().includes('unauthorized') || error.toLowerCase().includes('authentication')
+        const needsLogin = /log in|login|session|unauthorized|authentication/i.test(error)
         return (
-            <div className="flex items-center justify-center min-h-[80vh] w-full p-4">
-                <div className="bg-white p-6 md:p-8 rounded-2xl shadow-sm border border-gray-100 max-w-md w-full text-center space-y-6">
-                    <div className="w-16 h-16 bg-blue-50 rounded-full flex items-center justify-center mx-auto">
-                        <AlertCircle className="w-8 h-8 text-blue-500" />
-                    </div>
-                    <div>
-                        <h2 className="text-xl md:text-2xl font-bold text-gray-900 tracking-tight mb-2">Authentication Required</h2>
-                        <p className="text-gray-500 text-sm">
-                            {isAuthError ? "You need to be logged in to securely view and manage your VeriScale dashboard." : `Error: ${error}`}
-                        </p>
-                    </div>
-                    <Link href="/login" className="block w-full bg-gray-900 hover:bg-gray-800 text-white font-medium py-3 px-6 rounded-xl transition-colors duration-200 shadow-sm mt-4">
-                        Go to Login
-                    </Link>
+            <div className="flex min-h-[70vh] items-center justify-center p-4">
+                <div className="w-full max-w-md rounded-xl border border-[#E1E5EC] bg-white p-8">
+                    <h1 className="text-xl font-semibold tracking-tight">{needsLogin ? 'Log in to see your shop' : 'Your records could not be loaded'}</h1>
+                    <p className="mt-2 text-[#46526A]">
+                        {needsLogin ? 'Your sales and stock are private to your account.' : `Check your internet connection and try again. (${error})`}
+                    </p>
+                    {needsLogin ? (
+                        <Link href="/login" className={`${primaryButton} mt-6 w-full`}>Log in</Link>
+                    ) : (
+                        <button type="button" onClick={fetchData} className={`${primaryButton} mt-6 w-full`}>Try again</button>
+                    )}
                 </div>
             </div>
         )
     }
 
+    const todayDate = getLocalDateString(new Date())
+    const heading = dateFilterType === 'today'
+        ? `Today, ${new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'long' })}`
+        : filterLabel
+    const visibleSales = showAllSales ? filteredTransactions : filteredTransactions.slice(0, 6)
+    const productsSold = productAnalytics.filter(item => item.salesCount > 0)
+
+    const dialogError = notice?.tone === 'error' ? notice.text : undefined
+    const newProductUnit = getSharedUnit({ id: '', name: '', variants: unitNames.map((unit_name, i) => ({ id: String(i), product_id: '', unit_name })) }) || 'unit'
+    const sharedUnit = getSharedUnit(activeProduct)
+    const hasSalePrice = sellPrice > 0 && qty > 0
+    const isOverselling = stockAfterSale < -0.000001
+    const portionWorking = activeVariant
+        ? getUnitPortionLabel(activeVariant.unit_name).replace(/^Full Cost$|^Cost/, naira(activeProduct?.cost_price || 0)) + (qty > 1 ? ` × ${qty}` : '')
+        : ''
+
     return (
-        <div className="bg-[#FBFBFB] p-3 md:p-8 font-sans w-full min-h-screen">
-            <div className="max-w-7xl mx-auto space-y-6 md:space-y-8">
+        <main id="today" className="mx-auto flex max-w-[1200px] flex-col gap-6 px-4 pb-28 pt-6 sm:px-6 md:pb-12 md:pt-7">
 
-                {/* Header Section */}
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                    <div>
-                        <h1 className="text-2xl md:text-3xl font-bold text-gray-900 tracking-tight">Sales & Analytics Overview</h1>
-                        <p className="mt-1 text-sm text-gray-600">Track stock pieces, cost &amp; selling prices, automatic deductions, and profits effortlessly.</p>
-                    </div>
-                    <div className="flex items-center gap-3">
-                        <button
-                            onClick={handleOpenCreateModal}
-                            className="flex items-center gap-2 px-4 py-2.5 bg-gray-900 hover:bg-gray-800 text-white text-sm font-semibold rounded-xl shadow-sm transition-all hover:shadow duration-200"
-                        >
-                            <Plus className="w-4 h-4 text-emerald-400" />
-                            <span>Add Product &amp; Stock</span>
-                        </button>
-                    </div>
-                </div>
-
-                {/* Filter & Period Controls */}
-                <div className="bg-white rounded-2xl shadow-sm border border-gray-200 p-4 md:p-5 space-y-3.5 transition-all">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                        <div className="flex items-center gap-2.5">
-                            <div className="p-2 bg-indigo-50 text-indigo-600 rounded-xl">
-                                <Calendar className="w-4 h-4" />
-                            </div>
-                            <div>
-                                <div className="flex items-center gap-2">
-                                    <h3 className="text-sm font-bold text-gray-900">Period & Date Filter</h3>
-                                    {isFilterActive && (
-                                        <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-100">
-                                            <span className="w-1.5 h-1.5 rounded-full bg-indigo-500 animate-pulse"></span>
-                                            {filterLabel}
-                                        </span>
-                                    )}
-                                </div>
-                                <p className="text-xs text-gray-500">Filter sales, revenue, and profit across specific months or custom periods</p>
-                            </div>
-                        </div>
-
-                        {/* Quick Reset if filtered */}
-                        {isFilterActive && (
-                            <button
-                                type="button"
-                                onClick={resetFilter}
-                                className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-gray-600 hover:text-gray-900 bg-gray-100 hover:bg-gray-200 rounded-xl transition-colors cursor-pointer"
-                            >
-                                <RotateCcw className="w-3.5 h-3.5 text-gray-500" />
-                                <span>Reset to All Time</span>
-                            </button>
-                        )}
-                    </div>
-
-                    {/* Filter Mode Presets */}
-                    <div className="flex flex-wrap items-center gap-2 pt-1">
-                        <button
-                            type="button"
-                            onClick={() => setDateFilterType('all')}
-                            className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
-                                dateFilterType === 'all'
-                                    ? 'bg-gray-900 text-white shadow-xs'
-                                    : 'bg-gray-50 text-gray-600 hover:bg-gray-100 border border-gray-200/60'
-                            }`}
-                        >
-                            All Time
-                        </button>
-                        <button
-                            type="button"
-                            onClick={() => setDateFilterType('today')}
-                            className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
-                                dateFilterType === 'today'
-                                    ? 'bg-gray-900 text-white shadow-xs'
-                                    : 'bg-gray-50 text-gray-600 hover:bg-gray-100 border border-gray-200/60'
-                            }`}
-                        >
-                            Today
-                        </button>
-                        <button
-                            type="button"
-                            onClick={() => setDateFilterType('this_week')}
-                            className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
-                                dateFilterType === 'this_week'
-                                    ? 'bg-gray-900 text-white shadow-xs'
-                                    : 'bg-gray-50 text-gray-600 hover:bg-gray-100 border border-gray-200/60'
-                            }`}
-                        >
-                            This Week
-                        </button>
-                        <button
-                            type="button"
-                            onClick={() => setDateFilterType('this_month')}
-                            className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
-                                dateFilterType === 'this_month'
-                                    ? 'bg-gray-900 text-white shadow-xs'
-                                    : 'bg-gray-50 text-gray-600 hover:bg-gray-100 border border-gray-200/60'
-                            }`}
-                        >
-                            This Month
-                        </button>
-                        <button
-                            type="button"
-                            onClick={() => setDateFilterType('last_month')}
-                            className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
-                                dateFilterType === 'last_month'
-                                    ? 'bg-gray-900 text-white shadow-xs'
-                                    : 'bg-gray-50 text-gray-600 hover:bg-gray-100 border border-gray-200/60'
-                            }`}
-                        >
-                            Last Month
-                        </button>
-                        <button
-                            type="button"
-                            onClick={() => setDateFilterType('by_month')}
-                            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
-                                dateFilterType === 'by_month'
-                                    ? 'bg-indigo-600 text-white shadow-xs ring-2 ring-indigo-200'
-                                    : 'bg-indigo-50/70 text-indigo-700 hover:bg-indigo-100 border border-indigo-200/60'
-                            }`}
-                        >
-                            <CalendarRange className="w-3.5 h-3.5" />
-                            <span>Monthly Sequence</span>
-                        </button>
-                        <button
-                            type="button"
-                            onClick={() => setDateFilterType('custom')}
-                            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
-                                dateFilterType === 'custom'
-                                    ? 'bg-purple-600 text-white shadow-xs ring-2 ring-purple-200'
-                                    : 'bg-purple-50/70 text-purple-700 hover:bg-purple-100 border border-purple-200/60'
-                            }`}
-                        >
-                            <Filter className="w-3.5 h-3.5" />
-                            <span>Custom Date Range</span>
-                        </button>
-                    </div>
-
-                    {/* Sub-Panel: Monthly Sequence Picker */}
+            {/* Heading and period */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+                <h1 className="text-2xl font-semibold leading-tight tracking-tight sm:text-[26px]">{heading}</h1>
+                <div className="flex flex-wrap items-center gap-2">
                     {dateFilterType === 'by_month' && (
-                        <div className="pt-2 border-t border-gray-100 flex flex-wrap items-center gap-2.5 bg-indigo-50/40 p-3 rounded-xl border border-indigo-100">
-                            <span className="text-xs font-semibold text-gray-700">Month Sequence:</span>
-                            <div className="inline-flex items-center bg-white rounded-lg border border-gray-200 p-0.5 shadow-2xs">
-                                <button
-                                    type="button"
-                                    onClick={() => stepMonth(-1)}
-                                    title="Previous Month"
-                                    className="p-1.5 text-gray-500 hover:text-gray-900 hover:bg-gray-100 rounded-md transition-colors cursor-pointer"
-                                >
-                                    <ChevronLeft className="w-4 h-4" />
-                                </button>
-                                <input
-                                    type="month"
-                                    value={selectedMonth}
-                                    onChange={(e) => {
-                                        if (e.target.value) {
-                                            setSelectedMonth(e.target.value)
-                                        }
-                                    }}
-                                    className="px-2.5 py-1 text-xs font-bold text-gray-800 bg-transparent outline-none cursor-pointer"
-                                />
-                                <button
-                                    type="button"
-                                    onClick={() => stepMonth(1)}
-                                    title="Next Month"
-                                    className="p-1.5 text-gray-500 hover:text-gray-900 hover:bg-gray-100 rounded-md transition-colors cursor-pointer"
-                                >
-                                    <ChevronRight className="w-4 h-4" />
-                                </button>
-                            </div>
-                            <button
-                                type="button"
-                                onClick={setTodayMonth}
-                                className="px-2.5 py-1 text-xs font-medium text-indigo-700 hover:text-indigo-900 bg-indigo-100/70 hover:bg-indigo-100 rounded-lg transition-colors cursor-pointer"
-                            >
-                                Current Month
-                            </button>
-                            <span className="text-xs text-gray-500 ml-auto hidden md:inline">
-                                Showing transactions & profits strictly for <strong className="text-gray-800">{formatFriendlyMonth(selectedMonth)}</strong>
-                            </span>
+                        <div className="flex items-center gap-1">
+                            <button type="button" onClick={() => stepMonth(-1)} aria-label="Previous month" className={iconButton}><ChevronLeft className="h-5 w-5" /></button>
+                            <input type="month" aria-label="Month" value={selectedMonth} onChange={(e) => setSelectedMonth(e.target.value)} className={inlineField} />
+                            <button type="button" onClick={() => stepMonth(1)} aria-label="Next month" className={iconButton}><ChevronRight className="h-5 w-5" /></button>
                         </div>
                     )}
-
-                    {/* Sub-Panel: Custom Date Range Inputs */}
                     {dateFilterType === 'custom' && (
-                        <div className="pt-2 border-t border-gray-100 flex flex-wrap items-center gap-3 bg-purple-50/40 p-3 rounded-xl border border-purple-100">
-                            <div className="flex items-center gap-2">
-                                <label className="text-xs font-semibold text-gray-700">From:</label>
-                                <input
-                                    type="date"
-                                    value={startDate}
-                                    onChange={(e) => setStartDate(e.target.value)}
-                                    className="px-3 py-1.5 text-xs font-semibold text-gray-800 bg-white border border-gray-200 rounded-lg outline-none focus:ring-2 focus:ring-purple-200 focus:border-purple-500"
-                                />
-                            </div>
-                            <div className="flex items-center gap-2">
-                                <label className="text-xs font-semibold text-gray-700">To:</label>
-                                <input
-                                    type="date"
-                                    value={endDate}
-                                    onChange={(e) => setEndDate(e.target.value)}
-                                    className="px-3 py-1.5 text-xs font-semibold text-gray-800 bg-white border border-gray-200 rounded-lg outline-none focus:ring-2 focus:ring-purple-200 focus:border-purple-500"
-                                />
-                            </div>
-                            {(startDate || endDate) && (
-                                <button
-                                    type="button"
-                                    onClick={() => { setStartDate(''); setEndDate(''); }}
-                                    className="text-xs font-semibold text-gray-500 hover:text-red-600 transition-colors ml-auto cursor-pointer"
-                                >
-                                    Clear dates
-                                </button>
-                            )}
-                            {startDate && endDate && startDate > endDate && (
-                                <div className="w-full text-xs font-medium text-amber-600 flex items-center gap-1.5">
-                                    <AlertCircle className="w-3.5 h-3.5" />
-                                    <span>&quot;From&quot; date is after &quot;To&quot; date. Please adjust your range.</span>
-                                </div>
-                            )}
+                        <div className="flex flex-wrap items-center gap-2">
+                            <input type="date" aria-label="From" value={startDate} max={endDate || undefined} onChange={(e) => setStartDate(e.target.value)} className={inlineField} />
+                            <span className="text-[#56627A]">to</span>
+                            <input type="date" aria-label="To" value={endDate} min={startDate || undefined} onChange={(e) => setEndDate(e.target.value)} className={inlineField} />
                         </div>
                     )}
-
-                    {/* Filter Summary Banner (when filtered) */}
-                    {isFilterActive && (
-                        <div className="pt-2.5 border-t border-gray-100 flex flex-wrap items-center justify-between text-xs text-gray-600 gap-2 bg-gray-50/70 px-3.5 py-2.5 rounded-xl border border-gray-100">
-                            <div className="flex items-center gap-2">
-                                <span className="font-bold text-gray-900">{filterLabel}</span>
-                                <span className="text-gray-300">•</span>
-                                <span>Showing <strong>{filteredTransactions.length}</strong> {filteredTransactions.length === 1 ? 'sale' : 'sales'} (out of {allTimeSalesCount} total)</span>
-                            </div>
-                            <div className="flex items-center gap-3 font-medium">
-                                <span>Period Sales: <strong className="text-gray-900 font-bold">₦{totalRevenue.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong></span>
-                                <span>Period Profit: <strong className="text-emerald-600 font-bold">₦{totalProfit.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong></span>
-                            </div>
-                        </div>
-                    )}
+                    <label htmlFor="period" className="text-[#56627A]">Show</label>
+                    <select id="period" value={dateFilterType} onChange={(e) => { setDateFilterType(e.target.value as DateFilterType); setShowAllSales(false) }} className={inlineField}>
+                        <option value="today">Today</option>
+                        <option value="this_week">This week</option>
+                        <option value="this_month">This month</option>
+                        <option value="last_month">Last month</option>
+                        <option value="by_month">Choose a month</option>
+                        <option value="custom">Choose dates</option>
+                        <option value="all">All time</option>
+                    </select>
                 </div>
-
-                {/* Metrics Cards with Per-Product Breakdown Accordions */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 md:gap-6">
-                    
-                    {/* 1. Total Revenue Card with Dropdown */}
-                    <div className="bg-white rounded-2xl shadow-sm border border-gray-200 overflow-hidden transition-all duration-200">
-                        <div className="p-5 md:p-6">
-                            <div className="flex items-center justify-between">
-                                <div className="flex items-center gap-2">
-                                    <span className="text-xs md:text-sm font-semibold text-gray-500 uppercase tracking-wider">Total Revenue</span>
-                                    {isFilterActive && (
-                                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-blue-50 text-blue-700 border border-blue-100">
-                                            Period
-                                        </span>
-                                    )}
-                                </div>
-                                <div className="p-2 bg-blue-50 text-blue-600 rounded-xl">
-                                    <DollarSign className="w-4 h-4" />
-                                </div>
-                            </div>
-                            <p className="mt-2 text-2xl md:text-3xl font-extrabold text-gray-900 tracking-tight">
-                                ₦{totalRevenue.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                            </p>
-                            {isFilterActive && (
-                                <p className="text-[11px] text-gray-400 mt-1">
-                                    All-time total: ₦{allTimeRevenue.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                                </p>
-                            )}
-                            <div className="mt-4 pt-3 border-t border-gray-100 flex items-center justify-between">
-                                <button
-                                    onClick={() => setShowRevenueBreakdown(!showRevenueBreakdown)}
-                                    className="flex items-center gap-1.5 text-xs font-semibold text-indigo-600 hover:text-indigo-800 transition-colors focus:outline-none cursor-pointer"
-                                >
-                                    <span>{showRevenueBreakdown ? "Hide product breakdown" : "View breakdown by product"}</span>
-                                    {showRevenueBreakdown ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-                                </button>
-                                <span className="text-xs text-gray-400">{productAnalytics.length} goods</span>
-                            </div>
-                        </div>
-
-                        {/* Revenue Accordion Breakdown List */}
-                        {showRevenueBreakdown && (
-                            <div className="bg-gray-50/70 border-t border-gray-100 p-4 space-y-3">
-                                <h4 className="text-xs font-bold text-gray-600 uppercase tracking-wider">
-                                    Revenue Earned per Product {isFilterActive && `(${filterLabel})`}
-                                </h4>
-                                {productAnalytics.length === 0 ? (
-                                    <p className="text-xs text-gray-400 italic">No product revenue recorded for this period.</p>
-                                ) : (
-                                    <div className="space-y-2.5 max-h-56 overflow-y-auto pr-1">
-                                        {productAnalytics.map((item, idx) => (
-                                            <div key={idx} className="bg-white p-2.5 rounded-xl border border-gray-100 shadow-2xs space-y-1.5">
-                                                <div className="flex justify-between items-center text-xs">
-                                                    <span className="font-semibold text-gray-800 truncate max-w-[140px]">{item.name}</span>
-                                                    <span className="font-bold text-gray-900">₦{item.revenue.toLocaleString()}</span>
-                                                </div>
-                                                <div className="w-full bg-gray-100 rounded-full h-1.5 overflow-hidden">
-                                                    <div 
-                                                        className="bg-indigo-500 h-1.5 rounded-full transition-all duration-500" 
-                                                        style={{ width: `${Math.min(100, Math.max(3, item.revenuePercentage))}%` }}
-                                                    ></div>
-                                                </div>
-                                                <div className="flex justify-between text-[11px] text-gray-400">
-                                                    <span>{item.salesCount} {item.salesCount === 1 ? 'sale' : 'sales'}</span>
-                                                    <span>{item.revenuePercentage.toFixed(1)}% of period total</span>
-                                                </div>
-                                            </div>
-                                        ))}
-                                    </div>
-                                )}
-                            </div>
-                        )}
-                    </div>
-
-                    {/* 2. Total Profit Card with Dropdown */}
-                    <div className="bg-white rounded-2xl shadow-sm border border-gray-200 overflow-hidden transition-all duration-200">
-                        <div className="p-5 md:p-6">
-                            <div className="flex items-center justify-between">
-                                <div className="flex items-center gap-2">
-                                    <span className="text-xs md:text-sm font-semibold text-gray-500 uppercase tracking-wider">Total Profit</span>
-                                    {isFilterActive && (
-                                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-100">
-                                            Period
-                                        </span>
-                                    )}
-                                </div>
-                                <div className="p-2 bg-emerald-50 text-emerald-600 rounded-xl">
-                                    <TrendingUp className="w-4 h-4" />
-                                </div>
-                            </div>
-                            <p className="mt-2 text-2xl md:text-3xl font-extrabold text-emerald-600 tracking-tight">
-                                ₦{totalProfit.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                            </p>
-                            {isFilterActive && (
-                                <p className="text-[11px] text-gray-400 mt-1">
-                                    All-time total: ₦{allTimeProfit.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                                </p>
-                            )}
-                            <div className="mt-4 pt-3 border-t border-gray-100 flex items-center justify-between">
-                                <button
-                                    onClick={() => setShowProfitBreakdown(!showProfitBreakdown)}
-                                    className="flex items-center gap-1.5 text-xs font-semibold text-emerald-600 hover:text-emerald-800 transition-colors focus:outline-none cursor-pointer"
-                                >
-                                    <span>{showProfitBreakdown ? "Hide product breakdown" : "View breakdown by product"}</span>
-                                    {showProfitBreakdown ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-                                </button>
-                                <span className="text-xs text-gray-400">
-                                    {totalRevenue > 0 ? `${((totalProfit / totalRevenue) * 100).toFixed(1)}% margin` : '0% margin'}
-                                </span>
-                            </div>
-                        </div>
-
-                        {/* Profit Accordion Breakdown List */}
-                        {showProfitBreakdown && (
-                            <div className="bg-emerald-50/30 border-t border-gray-100 p-4 space-y-3">
-                                <h4 className="text-xs font-bold text-gray-600 uppercase tracking-wider">
-                                    Net Profit Earned per Product {isFilterActive && `(${filterLabel})`}
-                                </h4>
-                                {productAnalytics.length === 0 ? (
-                                    <p className="text-xs text-gray-400 italic">No product profit recorded for this period.</p>
-                                ) : (
-                                    <div className="space-y-2.5 max-h-56 overflow-y-auto pr-1">
-                                        {productAnalytics.map((item, idx) => {
-                                            const margin = item.revenue > 0 ? ((item.profit / item.revenue) * 100).toFixed(1) : '0'
-                                            return (
-                                                <div key={idx} className="bg-white p-2.5 rounded-xl border border-gray-100 shadow-2xs space-y-1.5">
-                                                    <div className="flex justify-between items-center text-xs">
-                                                        <span className="font-semibold text-gray-800 truncate max-w-[140px]">{item.name}</span>
-                                                        <span className="font-bold text-emerald-600">₦{item.profit.toLocaleString()}</span>
-                                                    </div>
-                                                    <div className="w-full bg-gray-100 rounded-full h-1.5 overflow-hidden">
-                                                        <div 
-                                                            className="bg-emerald-500 h-1.5 rounded-full transition-all duration-500" 
-                                                            style={{ width: `${Math.min(100, Math.max(3, item.profitPercentage))}%` }}
-                                                        ></div>
-                                                    </div>
-                                                    <div className="flex justify-between text-[11px] text-gray-400">
-                                                        <span>{margin}% margin</span>
-                                                        <span>{item.profitPercentage.toFixed(1)}% of period profit</span>
-                                                    </div>
-                                                </div>
-                                            )
-                                        })}
-                                    </div>
-                                )}
-                            </div>
-                        )}
-                    </div>
-
-                    {/* 3. Total Sales Card */}
-                    <div className="bg-white p-5 md:p-6 rounded-2xl shadow-sm border border-gray-200 flex flex-col justify-between">
-                        <div>
-                            <div className="flex items-center justify-between">
-                                <div className="flex items-center gap-2">
-                                    <span className="text-xs md:text-sm font-semibold text-gray-500 uppercase tracking-wider">Total Sales</span>
-                                    {isFilterActive && (
-                                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-purple-50 text-purple-700 border border-purple-100">
-                                            Period
-                                        </span>
-                                    )}
-                                </div>
-                                <div className="p-2 bg-purple-50 text-purple-600 rounded-xl">
-                                    <ShoppingBag className="w-4 h-4" />
-                                </div>
-                            </div>
-                            <p className="mt-2 text-2xl md:text-3xl font-extrabold text-gray-900 tracking-tight">
-                                {totalSalesCount} <span className="text-sm font-normal text-gray-500">completed</span>
-                            </p>
-                            {isFilterActive && (
-                                <p className="text-[11px] text-gray-400 mt-1">
-                                    All-time total: {allTimeSalesCount} sales
-                                </p>
-                            )}
-                        </div>
-                        <div className="mt-4 pt-3 border-t border-gray-100 flex items-center justify-between text-xs text-gray-500">
-                            <span>Average Ticket:</span>
-                            <span className="font-semibold text-gray-800">
-                                ₦{totalSalesCount > 0 ? (totalRevenue / totalSalesCount).toLocaleString(undefined, { maximumFractionDigits: 0 }) : '0'}
-                            </span>
-                        </div>
-                    </div>
-
-                    {/* 4. In-Stock Inventory & Capital Value Card */}
-                    <div className="bg-white p-5 md:p-6 rounded-2xl shadow-sm border border-gray-200 flex flex-col justify-between">
-                        <div>
-                            <div className="flex items-center justify-between">
-                                <div className="flex items-center gap-2">
-                                    <span className="text-xs md:text-sm font-semibold text-gray-500 uppercase tracking-wider">In-Stock Inventory</span>
-                                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-100">
-                                        Live
-                                    </span>
-                                </div>
-                                <div className="p-2 bg-indigo-50 text-indigo-600 rounded-xl">
-                                    <Warehouse className="w-4 h-4" />
-                                </div>
-                            </div>
-                            <p className="mt-2 text-2xl md:text-3xl font-extrabold text-gray-900 tracking-tight">
-                                {totalInventoryPieces.toLocaleString()} <span className="text-sm font-normal text-gray-500">pieces</span>
-                            </p>
-                            <p className="text-[11px] text-gray-500 mt-1">
-                                ₦{totalInventoryCapital.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} stock capital
-                            </p>
-                        </div>
-                        <div className="mt-4 pt-3 border-t border-gray-100 flex items-center justify-between text-xs">
-                            <span className="text-gray-500">{products.length} products</span>
-                            {lowStockCount > 0 ? (
-                                <span className="text-amber-600 font-semibold flex items-center gap-1">
-                                    <AlertTriangle className="w-3.5 h-3.5" /> {lowStockCount} low stock
-                                </span>
-                            ) : (
-                                <span className="text-emerald-600 font-semibold flex items-center gap-1">
-                                    <CheckCircle2 className="w-3.5 h-3.5" /> Healthy stock
-                                </span>
-                            )}
-                        </div>
-                    </div>
-
-                </div>
-
-                {/* Main Content Grid: Record Sale Form on left, Transactions on right */}
-                <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 md:gap-8 items-start">
-                    
-                    {/* RECORD SALE FORM */}
-                    <div className="lg:col-span-1">
-                        <form onSubmit={handleRecordSale} className="bg-white p-5 md:p-7 rounded-2xl shadow-sm border border-gray-200 space-y-4">
-                            
-                            <div className="flex items-center justify-between border-b border-gray-100 pb-3">
-                                <div>
-                                    <h2 className="text-lg font-bold text-gray-900">Record New Sale</h2>
-                                    <p className="text-xs text-gray-500">Auto-fills prices and reduces stock upon sale</p>
-                                </div>
-                                <div className="p-1.5 bg-indigo-50 text-indigo-600 rounded-lg">
-                                    <Calculator className="w-4 h-4" />
-                                </div>
-                            </div>
-
-                            {/* 1. Product Dropdown */}
-                            <div className="space-y-1.5">
-                                <label className="text-xs font-semibold text-gray-700 uppercase tracking-wider">Select Product</label>
-                                <select
-                                    value={selectedProductId}
-                                    onChange={(e) => handleProductChange(e.target.value)}
-                                    className="w-full px-3.5 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm font-semibold text-gray-900 focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 transition-all outline-none cursor-pointer"
-                                >
-                                    {products.length === 0 ? (
-                                        <option value="">No products found (Add one below)</option>
-                                    ) : (
-                                        products.map(p => (
-                                            <option key={p.id} value={p.id}>
-                                                {p.name} ({p.stock ?? 0} pcs in stock)
-                                            </option>
-                                        ))
-                                    )}
-                                    <option value="__ADD_NEW__" className="text-indigo-600 font-bold">+ Add New Product &amp; Stock...</option>
-                                </select>
-
-                                {/* Live Product Stock & Price Status Indicator */}
-                                {activeProduct && (
-                                    <div className="pt-1 space-y-1">
-                                        <div className="flex items-center justify-between text-xs">
-                                            <span className="text-gray-500 font-medium">Available Inventory:</span>
-                                            {(activeProduct.stock ?? 0) <= 0 ? (
-                                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-bold text-xs bg-red-50 text-red-700 border border-red-200">
-                                                    <AlertCircle className="w-3 h-3" /> Out of Stock (0 pcs)
-                                                </span>
-                                            ) : (activeProduct.stock ?? 0) <= 5 ? (
-                                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-bold text-xs bg-amber-50 text-amber-700 border border-amber-200">
-                                                    <AlertTriangle className="w-3 h-3" /> Low Stock ({activeProduct.stock} pcs left)
-                                                </span>
-                                            ) : (
-                                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-bold text-xs bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                                    <CheckCircle2 className="w-3 h-3" /> {activeProduct.stock} pcs in stock
-                                                </span>
-                                            )}
-                                        </div>
-                                    </div>
-                                )}
-                            </div>
-
-                            {/* 2. Portion / Unit Dropdown (Automatically divides cost price) */}
-                            <div className="space-y-1.5">
-                                <div className="flex items-center justify-between">
-                                    <label className="text-xs font-semibold text-gray-700 uppercase tracking-wider">Unit / Portion Sold</label>
-                                    {activeVariant && (
-                                        <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-full border border-indigo-100">
-                                            {activeVariant.unit_name} ({getUnitPortionLabel(activeVariant.unit_name)})
-                                        </span>
-                                    )}
-                                </div>
-                                <select
-                                    value={selectedVariantId}
-                                    onChange={(e) => handleVariantChange(e.target.value)}
-                                    disabled={!activeProduct || !activeProduct.variants || activeProduct.variants.length === 0}
-                                    className="w-full px-3.5 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm font-semibold text-gray-900 focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 transition-all outline-none disabled:opacity-50 cursor-pointer"
-                                >
-                                    {(!activeProduct || !activeProduct.variants || activeProduct.variants.length === 0) ? (
-                                        <option value="">No units defined for this product</option>
-                                    ) : (
-                                        activeProduct.variants.map(v => (
-                                            <option key={v.id} value={v.id}>
-                                                {v.unit_name}
-                                            </option>
-                                        ))
-                                    )}
-                                </select>
-                            </div>
-
-                            {/* 3. Cost Price (Auto-Divided) & Selling Price (Seller enters per sale) */}
-                            <div className="space-y-1">
-                                <div className="grid grid-cols-2 gap-3">
-                                    <div className="space-y-1">
-                                        <div className="flex items-center justify-between">
-                                            <label className="text-xs font-semibold text-gray-700 uppercase tracking-wider">Cost Price (₦)</label>
-                                            <span className="text-[10px] text-emerald-700 font-bold bg-emerald-50 px-1 rounded border border-emerald-100">
-                                                Auto-Divided
-                                            </span>
-                                        </div>
-                                        <input
-                                            type="number"
-                                            min="0"
-                                            placeholder="₦0"
-                                            value={costPrice}
-                                            onChange={(e) => setCostPrice(e.target.value === '' ? '' : Number(e.target.value))}
-                                            className="w-full px-3.5 py-2 bg-emerald-50/40 border border-emerald-200 rounded-xl text-sm font-bold text-emerald-950 focus:bg-white focus:border-emerald-500 outline-none"
-                                        />
-                                        <span className="text-[10px] text-gray-400 block truncate">
-                                            {activeProduct?.cost_price ? `Full bag cost: ₦${activeProduct.cost_price.toLocaleString()}` : ''}
-                                        </span>
-                                    </div>
-                                    <div className="space-y-1">
-                                        <div className="flex items-center justify-between">
-                                            <label className="text-xs font-semibold text-gray-700 uppercase tracking-wider">Selling Price (₦)</label>
-                                            <span className="text-[10px] text-indigo-700 font-bold bg-indigo-50 px-1 rounded border border-indigo-100">
-                                                You Enter
-                                            </span>
-                                        </div>
-                                        <input
-                                            type="number"
-                                            min="0"
-                                            required
-                                            placeholder="Enter price"
-                                            value={sellingPrice}
-                                            onChange={(e) => setSellingPrice(e.target.value === '' ? '' : Number(e.target.value))}
-                                            className="w-full px-3.5 py-2 bg-white border border-gray-300 rounded-xl text-sm font-bold text-gray-900 focus:border-indigo-500 outline-none ring-2 ring-indigo-50/60"
-                                        />
-                                        <span className="text-[10px] text-gray-400 block truncate">
-                                            Enter what you sold it for
-                                        </span>
-                                    </div>
-                                </div>
-                                <p className="text-[10px] text-gray-500 pt-0.5">
-                                    💡 Cost price auto-divides when selecting <strong>{activeVariant?.unit_name || 'portion'}</strong>. You only type your selling price.
-                                </p>
-                            </div>
-
-                            {/* 4. Quantity Selector with Remaining Stock Preview */}
-                            <div className="space-y-2">
-                                <div className="flex items-center justify-between">
-                                    <label className="text-xs font-semibold text-gray-700 uppercase tracking-wider block">Quantity Sold</label>
-                                    {activeProduct && (
-                                        <span className="text-[11px] text-gray-500">
-                                            After sale: <strong className={((activeProduct.stock ?? 0) - qty) < 0 ? 'text-red-600 font-bold' : 'text-gray-800'}>
-                                                {Math.max(0, (activeProduct.stock ?? 0) - qty)} pcs
-                                            </strong>
-                                        </span>
-                                    )}
-                                </div>
-                                
-                                <div className="flex gap-2">
-                                    {presetQuantities.map((preset) => {
-                                        const isSelected = qty === preset
-                                        return (
-                                            <button
-                                                key={preset}
-                                                type="button"
-                                                onClick={() => setQuantity(preset)}
-                                                className={`flex-1 py-1.5 text-xs font-bold rounded-lg border transition-all ${
-                                                    isSelected 
-                                                        ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs' 
-                                                        : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
-                                                }`}
-                                            >
-                                                {preset}
-                                            </button>
-                                        )
-                                    })}
-                                </div>
-
-                                <input
-                                    type="number"
-                                    min="1"
-                                    required
-                                    value={quantity}
-                                    onChange={(e) => setQuantity(e.target.value === '' ? '' : Number(e.target.value))}
-                                    placeholder="Quantity"
-                                    className="w-full px-3.5 py-2 bg-white border border-gray-200 rounded-xl text-sm text-gray-800 focus:border-indigo-500 outline-none"
-                                />
-                            </div>
-
-                            {/* 5. Date Picker */}
-                            <div className="space-y-1">
-                                <label className="text-xs font-semibold text-gray-700 uppercase tracking-wider">Sale Date</label>
-                                <input
-                                    type="date"
-                                    required
-                                    value={transactionDate}
-                                    onChange={(e) => setTransactionDate(e.target.value)}
-                                    className="w-full px-3.5 py-2 bg-gray-50 border border-gray-200 rounded-xl text-sm text-gray-700 focus:bg-white focus:border-indigo-500 outline-none"
-                                />
-                            </div>
-
-                            {/* 6. Live Total & Profit Calculation */}
-                            <div className="p-3.5 bg-gradient-to-br from-indigo-50/80 to-purple-50/80 rounded-xl border border-indigo-100 space-y-2">
-                                <div className="flex justify-between items-center text-xs">
-                                    <span className="text-gray-600 font-medium">Total Amount:</span>
-                                    <span className="font-extrabold text-sm text-indigo-950">
-                                        ₦{liveTotalAmount.toLocaleString(undefined, { minimumFractionDigits: 2 })}
-                                    </span>
-                                </div>
-                                <div className="flex justify-between items-center text-xs">
-                                    <span className="text-emerald-800 font-medium">Calculated Profit:</span>
-                                    <span className="font-bold text-emerald-700">
-                                        ₦{liveTotalProfit.toLocaleString(undefined, { minimumFractionDigits: 2 })}
-                                    </span>
-                                </div>
-                                {liveTotalAmount > 0 && (
-                                    <div className="flex justify-between items-center text-[11px] text-gray-400 pt-1 border-t border-indigo-100/60">
-                                        <span>Profit Margin:</span>
-                                        <span className="font-semibold text-emerald-700">
-                                            {((liveTotalProfit / liveTotalAmount) * 100).toFixed(1)}%
-                                        </span>
-                                    </div>
-                                )}
-                            </div>
-
-                            {/* 7. Submit Action Button */}
-                            <button
-                                type="submit"
-                                disabled={isSubmitting || !activeProduct || !activeVariant}
-                                className="w-full py-3.5 px-4 bg-gray-900 hover:bg-gray-800 disabled:bg-gray-300 disabled:cursor-not-allowed text-white text-sm font-bold rounded-xl shadow-sm transition-all duration-200 flex items-center justify-center gap-2 cursor-pointer"
-                            >
-                                {isSubmitting ? (
-                                    <>
-                                        <svg className="animate-spin h-4 w-4 text-white" viewBox="0 0 24 24" fill="none">
-                                            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                                            <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z" />
-                                        </svg>
-                                        <span>Recording Sale &amp; Updating Stock...</span>
-                                    </>
-                                ) : (
-                                    <>
-                                        <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                                        <span>{products.length === 0 ? "Add Product First" : "Record Sale & Deduct Stock"}</span>
-                                    </>
-                                )}
-                            </button>
-
-                        </form>
-                    </div>
-
-                    {/* TRANSACTIONS TABLE & GOODS DIRECTORY */}
-                    <div className="lg:col-span-2 space-y-6">
-
-                        {/* Recent Transactions Card */}
-                        <div className="bg-white p-5 md:p-6 rounded-2xl shadow-sm border border-gray-200">
-                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 mb-4 md:mb-6">
-                                <div>
-                                    <div className="flex items-center gap-2">
-                                        <h2 className="text-lg font-bold text-gray-900">Recent Transactions</h2>
-                                        {isFilterActive && (
-                                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-100">
-                                                {filterLabel}
-                                            </span>
-                                        )}
-                                    </div>
-                                    <p className="text-xs text-gray-500">Portions, sale amounts, and net profits</p>
-                                </div>
-                                <div className="flex items-center gap-2">
-                                    <span className="text-xs font-semibold px-2.5 py-1 bg-gray-100 text-gray-700 rounded-lg">
-                                        {filteredTransactions.length} {filteredTransactions.length === 1 ? 'record' : 'records'}
-                                        {isFilterActive && ` of ${allTimeSalesCount}`}
-                                    </span>
-                                    {isFilterActive && (
-                                        <button
-                                            type="button"
-                                            onClick={resetFilter}
-                                            title="Reset filter to All Time"
-                                            className="p-1 text-gray-400 hover:text-gray-700 hover:bg-gray-100 rounded-md transition-colors cursor-pointer"
-                                        >
-                                            <RotateCcw className="w-3.5 h-3.5" />
-                                        </button>
-                                    )}
-                                </div>
-                            </div>
-
-                            {filteredTransactions.length === 0 ? (
-                                <div className="text-center py-12 text-gray-400 bg-gray-50/50 rounded-xl border border-dashed border-gray-200">
-                                    <ShoppingBag className="w-8 h-8 mx-auto mb-2 text-gray-300" />
-                                    <p className="text-sm font-medium">
-                                        {isFilterActive ? 'No sales found for this period.' : 'No sales recorded yet.'}
-                                    </p>
-                                    <p className="text-xs text-gray-400 mt-1">
-                                        {isFilterActive ? (
-                                            <button
-                                                type="button"
-                                                onClick={resetFilter}
-                                                className="text-indigo-600 hover:underline font-semibold cursor-pointer"
-                                            >
-                                                Click here to reset filter to All Time
-                                            </button>
-                                        ) : (
-                                            'Select a product on the left to record your first sale.'
-                                        )}
-                                    </p>
-                                </div>
-                            ) : (
-                                <div className="overflow-x-auto pb-12 -mx-5 md:-mx-6 px-5 md:px-6">
-                                    <table className="w-full text-sm text-left text-gray-500 min-w-[540px]">
-                                        <thead className="text-xs text-gray-700 uppercase bg-[#E8F9FF] rounded-lg">
-                                            <tr>
-                                                <th className="px-4 py-3.5 font-semibold rounded-l-lg">Product & Portion</th>
-                                                <th className="px-4 py-3.5 font-semibold">Date</th>
-                                                <th className="px-4 py-3.5 font-semibold">Total Sale</th>
-                                                <th className="px-4 py-3.5 font-semibold">Net Profit</th>
-                                                <th className="px-4 py-3.5 font-semibold text-right rounded-r-lg">Action</th>
-                                            </tr>
-                                        </thead>
-                                        <tbody className="divide-y divide-gray-100">
-                                            {filteredTransactions.map((tx) => (
-                                                <tr key={tx.id} className="hover:bg-gray-50/80 transition-colors">
-                                                    <td className="px-4 py-3.5 font-medium text-gray-900">
-                                                        <div className="flex flex-col">
-                                                            <span className="font-semibold text-gray-900">{tx.items}</span>
-                                                        </div>
-                                                    </td>
-                                                    <td className="px-4 py-3.5 text-gray-600 text-xs">
-                                                        <div className="flex flex-col">
-                                                            <span>{new Date(tx.date).toLocaleDateString()}</span>
-                                                            <span className="text-[10px] text-gray-400">{new Date(tx.date).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
-                                                        </div>
-                                                    </td>
-                                                    <td className="px-4 py-3.5 text-gray-900 font-semibold">
-                                                        ₦{tx.totalAmount.toLocaleString(undefined, { minimumFractionDigits: 2 })}
-                                                    </td>
-                                                    <td className="px-4 py-3.5 text-emerald-600 font-semibold">
-                                                        ₦{tx.totalProfit.toLocaleString(undefined, { minimumFractionDigits: 2 })}
-                                                    </td>
-                                                    <td className="px-4 py-3.5 text-right relative">
-                                                        <button
-                                                            onClick={() => setActiveDropdown(activeDropdown?.id === tx.id ? null : { type: 'transaction', id: tx.id })}
-                                                            className="text-gray-400 hover:text-gray-900 p-1.5 rounded-lg hover:bg-gray-100 transition-colors cursor-pointer"
-                                                        >
-                                                            <MoreVertical className="w-4 h-4" />
-                                                        </button>
-                                                        {activeDropdown?.id === tx.id && (
-                                                            <>
-                                                                <div className="fixed inset-0 z-40" onClick={() => setActiveDropdown(null)}></div>
-                                                                <div className="absolute right-4 top-10 w-32 bg-white rounded-xl shadow-lg border border-gray-100 z-50 py-1 text-left">
-                                                                    <button
-                                                                        onClick={() => { setActiveDropdown(null); handleOpenEditTransaction(tx); }}
-                                                                        className="w-full px-3 py-1.5 text-xs text-gray-700 hover:bg-gray-50 hover:text-indigo-600 flex items-center gap-2 font-medium cursor-pointer"
-                                                                    >
-                                                                        <Pencil className="w-3.5 h-3.5 text-indigo-600" /> Edit
-                                                                    </button>
-                                                                    <button
-                                                                        onClick={() => { setActiveDropdown(null); deleteTransaction(tx.id); }}
-                                                                        className="w-full px-3 py-1.5 text-xs text-red-600 hover:bg-red-50 flex items-center gap-2 font-medium cursor-pointer"
-                                                                    >
-                                                                        <Trash2 className="w-3.5 h-3.5" /> Delete
-                                                                    </button>
-                                                                </div>
-                                                            </>
-                                                        )}
-                                                    </td>
-                                                </tr>
-                                            ))}
-                                        </tbody>
-                                    </table>
-                                </div>
-                            )}
-                        </div>
-
-                        {/* Products & Stock Inventory Directory */}
-                        <div className="bg-white p-5 md:p-6 rounded-2xl shadow-sm border border-gray-200">
-                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
-                                <div className="flex items-center gap-2">
-                                    <Boxes className="w-5 h-5 text-indigo-600" />
-                                    <div>
-                                        <h3 className="text-base font-bold text-gray-900">Your Products &amp; Stock Inventory</h3>
-                                        <p className="text-xs text-gray-500">Track purchase costs, selling prices, and remaining pieces</p>
-                                    </div>
-                                </div>
-                                <button
-                                    onClick={handleOpenCreateModal}
-                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-gray-900 hover:bg-gray-800 rounded-xl transition-colors shadow-2xs cursor-pointer"
-                                >
-                                    <Plus className="w-3.5 h-3.5 text-emerald-400" />
-                                    <span>Add Product &amp; Stock</span>
-                                </button>
-                            </div>
-
-                            {products.length === 0 ? (
-                                <div className="text-center py-10 text-gray-400 bg-gray-50/50 rounded-xl border border-dashed border-gray-200 space-y-2">
-                                    <Boxes className="w-8 h-8 mx-auto text-gray-300" />
-                                    <p className="text-sm font-semibold text-gray-700">No products added yet.</p>
-                                    <p className="text-xs text-gray-400">Click &quot;Add Product &amp; Stock&quot; to state your first product and its initial quantity.</p>
-                                </div>
-                            ) : (
-                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                                    {products.map(p => {
-                                        const stockQty = Number(p.stock) || 0
-                                        const costP = Number(p.cost_price) || 0
-                                        const sellP = Number(p.price) || 0
-                                        const unitProfit = sellP - costP
-                                        const totalStockValue = stockQty * costP
-
-                                        return (
-                                            <div key={p.id} className="p-4 rounded-2xl border border-gray-200/80 bg-white space-y-3 hover:border-indigo-300 hover:shadow-xs transition-all">
-                                                
-                                                {/* Header & Stock Status */}
-                                                <div className="flex justify-between items-start gap-2">
-                                                    <div>
-                                                        <h4 className="font-bold text-sm text-gray-900 leading-tight">{p.name}</h4>
-                                                        <span className="text-[11px] text-gray-400">{p.variants?.length || 1} unit portion(s)</span>
-                                                    </div>
-                                                    
-                                                    {/* Stock Badge */}
-                                                    {stockQty <= 0 ? (
-                                                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-red-50 text-red-700 border border-red-200">
-                                                            <span className="w-1.5 h-1.5 rounded-full bg-red-500"></span>
-                                                            0 in stock
-                                                        </span>
-                                                    ) : stockQty <= 5 ? (
-                                                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-50 text-amber-700 border border-amber-200">
-                                                            <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse"></span>
-                                                            Low: {stockQty} left
-                                                        </span>
-                                                    ) : (
-                                                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
-                                                            {stockQty} in stock
-                                                        </span>
-                                                    )}
-                                                </div>
-
-                                                {/* Portion Cost Breakdown Grid (Shows every unit/portion with its divided cost) */}
-                                                <div className="flex flex-wrap gap-2 p-2.5 bg-gray-50/90 rounded-xl text-xs border border-gray-100">
-                                                    {p.variants && p.variants.length > 0 ? (
-                                                        p.variants.map((v) => {
-                                                            const mult = getUnitMultiplier(v.unit_name)
-                                                            const unitCost = Math.round(costP * mult * 100) / 100
-                                                            const formula = getUnitPortionLabel(v.unit_name)
-                                                            return (
-                                                                <div key={v.id} className="bg-white px-2.5 py-1.5 rounded-lg border border-gray-200/70 shadow-2xs flex-1 min-w-[85px]">
-                                                                    <span className="text-gray-500 block text-[10px] font-semibold truncate">
-                                                                        {v.unit_name}
-                                                                    </span>
-                                                                    <span className="font-extrabold text-gray-900 text-xs">
-                                                                        ₦{unitCost.toLocaleString()}
-                                                                    </span>
-                                                                    <span className="text-[9px] text-indigo-600 block font-medium">
-                                                                        {formula}
-                                                                    </span>
-                                                                </div>
-                                                            )
-                                                        })
-                                                    ) : (
-                                                        <div className="bg-white px-2.5 py-1.5 rounded-lg border border-gray-200/70 shadow-2xs flex-1">
-                                                            <span className="text-gray-400 block text-[10px] font-semibold">Full Unit</span>
-                                                            <span className="font-extrabold text-gray-900">₦{costP.toLocaleString()}</span>
-                                                        </div>
-                                                    )}
-                                                </div>
-
-                                                {/* Stock Value & Units */}
-                                                <div className="flex items-center justify-between text-[11px] text-gray-500 pt-0.5">
-                                                    <span>Total Stock Capital: <strong className="text-gray-900">₦{totalStockValue.toLocaleString()}</strong></span>
-                                                    <div className="flex flex-wrap gap-1">
-                                                        {p.variants?.map(v => (
-                                                            <span key={v.id} className="bg-gray-100 text-gray-600 px-1.5 py-0.5 rounded text-[10px] font-medium">
-                                                                {v.unit_name}
-                                                            </span>
-                                                        ))}
-                                                    </div>
-                                                </div>
-
-                                                {/* Action Buttons: Restock, Edit, Delete */}
-                                                <div className="flex items-center justify-between pt-2 border-t border-gray-100">
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => handleOpenRestockModal(p)}
-                                                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-emerald-700 hover:text-emerald-800 bg-emerald-50 hover:bg-emerald-100 rounded-lg transition-colors cursor-pointer"
-                                                    >
-                                                        <PackagePlus className="w-3.5 h-3.5" />
-                                                        <span>+ Restock Bags</span>
-                                                    </button>
-                                                    <div className="flex items-center gap-1.5">
-                                                        <button
-                                                            onClick={() => handleOpenEditModal(p)}
-                                                            title="Edit Product, Cost & Stock"
-                                                            className="flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-gray-700 hover:text-indigo-600 bg-white rounded-lg border border-gray-200 hover:border-indigo-200 transition-colors shadow-2xs cursor-pointer"
-                                                        >
-                                                            <Pencil className="w-3 h-3 text-indigo-600" />
-                                                            <span>Edit</span>
-                                                        </button>
-                                                        <button
-                                                            onClick={() => handleDeleteProduct(p.id, p.name)}
-                                                            title="Delete Product"
-                                                            className="flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-gray-500 hover:text-red-600 bg-white hover:bg-red-50 rounded-lg border border-gray-200 hover:border-red-200 transition-colors shadow-2xs cursor-pointer"
-                                                        >
-                                                            <Trash2 className="w-3 h-3" />
-                                                            <span>Delete</span>
-                                                        </button>
-                                                    </div>
-                                                </div>
-
-                                            </div>
-                                        )
-                                    })}
-                                </div>
-                            )}
-                        </div>
-
-                    </div>
-                </div>
-
             </div>
 
-            {/* PRODUCT SETUP & EDIT MODAL */}
-            {isProductModalOpen && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-gray-900/60 backdrop-blur-xs overflow-y-auto">
-                    <div className="bg-white rounded-3xl shadow-2xl border border-gray-100 max-w-lg w-full p-6 md:p-8 space-y-5 max-h-[90vh] overflow-y-auto">
-                        
-                        {/* Modal Header */}
-                        <div className="flex items-center justify-between border-b border-gray-100 pb-3">
-                            <div>
-                                <h3 className="text-xl font-extrabold text-gray-900">
-                                    {editingProduct ? `Edit "${editingProduct.name}"` : "Add Product & Stock"}
-                                </h3>
-                                <p className="text-xs text-gray-500">
-                                    {editingProduct 
-                                        ? "Update full bag cost price and total stock pieces/bags." 
-                                        : "Enter product name, cost price for a full bag, and initial stock bought."}
-                                </p>
-                            </div>
-                            <button
-                                onClick={() => { setIsProductModalOpen(false); setEditingProduct(null); }}
-                                className="p-2 text-gray-400 hover:text-gray-700 rounded-full hover:bg-gray-100 cursor-pointer"
-                            >
-                                <X className="w-5 h-5" />
-                            </button>
+            <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.45fr)]">
+
+                {/* Totals: first on a computer, below the sale form on a phone */}
+                <section aria-label={`Totals: ${heading}`} className="order-2 grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-[#E1E5EC] bg-[#E1E5EC] lg:order-1 lg:col-span-2 lg:grid-cols-4">
+                    <Total label="Sales" value={naira(totalRevenue)} note={`${totalSalesCount} ${totalSalesCount === 1 ? 'sale' : 'sales'}`} />
+                    <Total label="Goods cost" value={naira(totalRevenue - totalProfit)} />
+                    <Total label="Profit on sales" value={naira(totalProfit)} note="Before rent and transport" valueClass={totalProfit < 0 ? 'text-[#A8200D]' : 'text-[#0A6B43]'} />
+                    <Total label="Money in stock" value={naira(totalInventoryCapital)} note={`${products.length} ${products.length === 1 ? 'product' : 'products'}`} />
+                </section>
+
+                {/* Record a sale */}
+                <section aria-labelledby="sell-heading" className="order-1 rounded-xl border border-[#C9D0DC] bg-white p-4 sm:p-6 lg:order-2">
+                    <h2 id="sell-heading" className="text-xl font-semibold tracking-tight">Record a sale</h2>
+
+                    {products.length === 0 ? (
+                        <div className="mt-3">
+                            <p className="text-[#46526A]">Add the first thing you sell, with what you paid for it and how many you have. Then you can record sales here.</p>
+                            <button type="button" onClick={handleOpenCreateModal} className={`${primaryButton} mt-5 w-full`}>Add your first product</button>
                         </div>
-
-                        <form onSubmit={handleSaveProduct} className="space-y-4">
-                            
-                            {/* 1. Product Name */}
-                            <div className="space-y-1.5">
-                                <label className="text-xs font-bold text-gray-700 uppercase tracking-wider">Product Name</label>
-                                <input
-                                    type="text"
-                                    required
-                                    placeholder="e.g. Basmati Rice, Sugar, Beans, Flour, Palm Oil"
-                                    value={newProductName}
-                                    onChange={(e) => setNewProductName(e.target.value)}
-                                    className="w-full px-3.5 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm text-gray-900 font-semibold focus:bg-white focus:border-indigo-500 outline-none"
-                                />
+                    ) : (
+                        <form onSubmit={handleRecordSale} noValidate className="mt-5 flex flex-col gap-5">
+                            <div className="flex flex-col gap-1.5">
+                                <div className="flex justify-between gap-3">
+                                    <label htmlFor="sale-product" className="font-medium">Product</label>
+                                    <span className="text-[#56627A]">{describeStock(activeProduct, activeProduct?.stock)} left</span>
+                                </div>
+                                <select id="sale-product" value={selectedProductId} onChange={(e) => handleProductChange(e.target.value)} className={field}>
+                                    {products.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                                </select>
                             </div>
 
-                            {/* 2. Cost Price (Full Bag / Unit Cost) */}
-                            <div className="space-y-1.5">
-                                <label className="text-xs font-bold text-gray-700 uppercase tracking-wider">
-                                    Cost Price (₦) — Full Unit / Full Bag Cost
-                                </label>
-                                <input
-                                    type="number"
-                                    min="0"
-                                    required
-                                    placeholder="e.g. ₦80,000"
-                                    value={newCostPrice}
-                                    onChange={(e) => setNewCostPrice(e.target.value === '' ? '' : Number(e.target.value))}
-                                    className="w-full px-3.5 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm text-gray-900 font-semibold focus:bg-white focus:border-indigo-500 outline-none"
-                                />
-                                <span className="text-[10px] text-gray-400 block">
-                                    What you paid for 1 full bag/unit. When you sell 1/2, 1/4, 2/12, or 1/12 bag, the system will divide this cost automatically.
-                                </span>
-                            </div>
-
-                            {/* 3. Pieces / Bags Bought */}
-                            <div className="space-y-1.5">
-                                <label className="text-xs font-bold text-gray-700 uppercase tracking-wider">
-                                    How Many Pieces / Bags Did You Buy?
-                                </label>
-                                <input
-                                    type="number"
-                                    min="0"
-                                    required
-                                    placeholder="e.g. 50"
-                                    value={newStock}
-                                    onChange={(e) => setNewStock(e.target.value === '' ? '' : Number(e.target.value))}
-                                    className="w-full px-3.5 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm text-gray-900 font-semibold focus:bg-white focus:border-indigo-500 outline-none"
-                                />
-                                <span className="text-[10px] text-gray-400 block">
-                                    Total bags or pieces currently available in your inventory.
-                                </span>
-                            </div>
-
-                            {/* 4. Live Automatic Portion Cost Breakdown (Dynamically displays every defined unit) */}
-                            {Number(newCostPrice) > 0 && (
-                                <div className="p-3.5 bg-gradient-to-br from-indigo-50/80 to-emerald-50/80 rounded-2xl border border-indigo-100 space-y-2.5">
-                                    <div className="flex items-center justify-between text-xs font-bold text-gray-800">
-                                        <span>Automatic Portion Cost Breakdown:</span>
-                                        <span className="text-[10px] text-indigo-700 bg-white px-2 py-0.5 rounded-full border border-indigo-100">
-                                            Calculated Live
-                                        </span>
-                                    </div>
-                                    <div className="flex flex-wrap gap-2 text-xs">
-                                        {unitNames.filter(u => u.trim() !== '').map((unit, idx) => {
-                                            const mult = getUnitMultiplier(unit)
-                                            const unitCost = Math.round((Number(newCostPrice) || 0) * mult * 100) / 100
-                                            const label = getUnitPortionLabel(unit)
-                                            return (
-                                                <div key={idx} className="bg-white p-2.5 rounded-xl border border-indigo-100 shadow-2xs text-center flex-1 min-w-[95px]">
-                                                    <span className="text-gray-600 block text-[11px] font-bold truncate">{unit}</span>
-                                                    <span className="font-extrabold text-indigo-950 text-xs">₦{unitCost.toLocaleString()}</span>
-                                                    <span className="text-[9px] text-indigo-600 block mt-0.5 font-medium">{label}</span>
-                                                </div>
-                                            )
-                                        })}
-                                    </div>
-                                    {Number(newStock) > 0 && (
-                                        <div className="flex justify-between items-center text-xs pt-1.5 border-t border-indigo-100 text-gray-700">
-                                            <span>Total Inventory Capital ({newStock} bags/units):</span>
-                                            <strong className="text-gray-900 font-extrabold">
-                                                ₦{((Number(newStock) || 0) * (Number(newCostPrice) || 0)).toLocaleString()}
-                                            </strong>
-                                        </div>
-                                    )}
-                                </div>
-                            )}
-
-                            {/* 5. Units / Portions Setup */}
-                            <div className="space-y-2 pt-1 border-t border-gray-100">
-                                <div className="flex justify-between items-center">
-                                    <label className="text-xs font-bold text-gray-700 uppercase tracking-wider">Portion / Selling Units</label>
-                                    <span className="text-[10px] text-gray-400">Optional custom units</span>
-                                </div>
-                                <div className="flex flex-wrap gap-1.5">
-                                    <button
-                                        type="button"
-                                        onClick={() => applyUnitPreset('pieces')}
-                                        className="px-2.5 py-1 text-xs font-semibold bg-purple-50 text-purple-700 border border-purple-200 rounded-lg hover:bg-purple-100 transition-colors cursor-pointer"
-                                    >
-                                        📦 Pieces (Single, Pack, Carton)
-                                    </button>
-                                    <button
-                                        type="button"
-                                        onClick={() => applyUnitPreset('bags')}
-                                        className="px-2.5 py-1 text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 rounded-lg hover:bg-indigo-100 transition-colors cursor-pointer"
-                                    >
-                                        🌾 Bags &amp; Portions (Full, 1/2, 1/4, 2/12, 1/12)
-                                    </button>
-                                    <button
-                                        type="button"
-                                        onClick={() => applyUnitPreset('weight')}
-                                        className="px-2.5 py-1 text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-lg hover:bg-emerald-100 transition-colors cursor-pointer"
-                                    >
-                                        ⚖️ Weight (1kg, 1/2kg)
-                                    </button>
-                                </div>
-
-                                <div className="space-y-2 max-h-40 overflow-y-auto pr-1 pt-1">
-                                    {unitNames.map((unit, idx) => (
-                                        <div key={idx} className="flex items-center gap-2">
-                                            <input
-                                                type="text"
-                                                required
-                                                placeholder={`e.g. Single Piece, Pack, 1 Kg`}
-                                                value={unit}
-                                                onChange={(e) => updateUnitName(idx, e.target.value)}
-                                                className="flex-1 px-3 py-1.5 bg-gray-50 border border-gray-200 rounded-xl text-xs font-semibold text-gray-800 focus:bg-white focus:border-indigo-500 outline-none"
-                                            />
+                            <fieldset>
+                                <legend className="font-medium">{sharedUnit ? `How much of a ${sharedUnit}?` : 'Which size?'}</legend>
+                                <div className={`mt-1.5 grid gap-2 ${sharedUnit ? 'grid-cols-[repeat(auto-fit,minmax(56px,1fr))]' : 'grid-cols-[repeat(auto-fit,minmax(110px,1fr))]'}`}>
+                                    {activeProduct?.variants?.map(v => {
+                                        const isSelected = v.id === activeVariant?.id
+                                        const label = sharedUnit ? v.unit_name.trim().replace(/\s*\S+$/, '') || v.unit_name : v.unit_name
+                                        return (
                                             <button
+                                                key={v.id}
                                                 type="button"
-                                                onClick={() => removeUnitRow(idx)}
-                                                className="p-1.5 text-gray-400 hover:text-red-600 rounded-lg hover:bg-gray-100 transition-colors cursor-pointer"
+                                                aria-pressed={isSelected}
+                                                aria-label={v.unit_name}
+                                                onClick={() => handleVariantChange(v.id)}
+                                                className={`min-h-12 cursor-pointer rounded-lg border px-2 font-medium transition-colors ${isSelected ? 'border-[#3730A3] bg-[#3730A3] text-white' : 'border-[#C9D0DC] bg-white hover:border-[#3730A3]'}`}
                                             >
-                                                <Trash2 className="w-3.5 h-3.5" />
+                                                {label}
                                             </button>
-                                        </div>
-                                    ))}
+                                        )
+                                    })}
                                 </div>
-                                <button
-                                    type="button"
-                                    onClick={addUnitRow}
-                                    className="inline-flex items-center gap-1 text-xs font-bold text-indigo-600 hover:text-indigo-800 cursor-pointer"
-                                >
-                                    <Plus className="w-3.5 h-3.5" /> Add another unit
-                                </button>
-                            </div>
+                            </fieldset>
 
-                            {/* Modal Actions */}
-                            <div className="flex items-center justify-between pt-3 border-t border-gray-100">
-                                {editingProduct ? (
-                                    <button
-                                        type="button"
-                                        onClick={() => {
-                                            const prod = editingProduct
-                                            setIsProductModalOpen(false)
-                                            setEditingProduct(null)
-                                            handleDeleteProduct(prod.id, prod.name)
-                                        }}
-                                        className="px-3.5 py-2.5 text-xs font-semibold text-red-600 hover:text-red-700 bg-red-50 hover:bg-red-100 rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer"
-                                    >
-                                        <Trash2 className="w-3.5 h-3.5" />
-                                        <span>Delete Product</span>
-                                    </button>
-                                ) : (
-                                    <div></div>
-                                )}
-                                <div className="flex items-center gap-2">
-                                    <button
-                                        type="button"
-                                        onClick={() => { setIsProductModalOpen(false); setEditingProduct(null); }}
-                                        className="px-4 py-2.5 text-xs font-semibold text-gray-600 bg-gray-100 hover:bg-gray-200 rounded-xl transition-colors cursor-pointer"
-                                    >
-                                        Cancel
-                                    </button>
-                                    <button
-                                        type="submit"
-                                        disabled={isSavingProduct}
-                                        className="px-5 py-2.5 text-xs font-bold text-white bg-gray-900 hover:bg-gray-800 disabled:opacity-50 rounded-xl shadow-sm transition-all flex items-center gap-2 cursor-pointer"
-                                    >
-                                        {isSavingProduct ? "Saving..." : (editingProduct ? "Update Product & Stock" : "Save Product & Stock")}
-                                    </button>
+                            <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)] gap-3">
+                                <div className="flex flex-col gap-1.5">
+                                    <label htmlFor="sale-quantity" className="font-medium">How many?</label>
+                                    <input id="sale-quantity" type="number" inputMode="numeric" min="1" value={quantity} onChange={(e) => setQuantity(e.target.value === '' ? '' : Number(e.target.value))} className={field} />
+                                </div>
+                                <div className="flex flex-col gap-1.5">
+                                    <label htmlFor="sale-price" className="font-medium">Selling price each (₦)</label>
+                                    <input id="sale-price" type="number" inputMode="decimal" min="0" step="any" value={sellingPrice} onChange={(e) => setSellingPrice(e.target.value === '' ? '' : Number(e.target.value))} className={field} />
                                 </div>
                             </div>
 
-                        </form>
-
-                    </div>
-                </div>
-            )}
-
-            {/* QUICK RESTOCK MODAL */}
-            {restockProduct && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-gray-900/60 backdrop-blur-xs">
-                    <div className="bg-white rounded-3xl shadow-2xl border border-gray-100 max-w-md w-full p-6 space-y-4">
-                        <div className="flex items-center justify-between border-b border-gray-100 pb-3">
-                            <div className="flex items-center gap-2.5">
-                                <div className="p-2 bg-emerald-50 text-emerald-600 rounded-xl">
-                                    <PackagePlus className="w-5 h-5" />
-                                </div>
-                                <div>
-                                    <h3 className="text-lg font-bold text-gray-900">Restock Product</h3>
-                                    <p className="text-xs text-gray-500">Add pieces bought to update inventory</p>
-                                </div>
-                            </div>
-                            <button
-                                onClick={() => { setRestockProduct(null); setRestockQuantity(''); }}
-                                className="p-1.5 text-gray-400 hover:text-gray-700 rounded-full hover:bg-gray-100 cursor-pointer"
-                            >
-                                <X className="w-5 h-5" />
-                            </button>
-                        </div>
-
-                        <form onSubmit={handleQuickRestockSubmit} className="space-y-4">
-                            <div className="p-3 bg-gray-50 rounded-xl space-y-1">
-                                <span className="text-xs text-gray-400 block font-medium">Selected Product:</span>
-                                <h4 className="font-bold text-sm text-gray-900">{restockProduct.name}</h4>
-                                <div className="flex items-center justify-between text-xs text-gray-600 pt-1">
-                                    <span>Current Stock: <strong className="text-gray-900">{restockProduct.stock ?? 0} pieces</strong></span>
-                                    <span>Cost: ₦{(restockProduct.cost_price ?? 0).toLocaleString()}</span>
-                                </div>
+                            <div className="flex items-center justify-between gap-3">
+                                <label htmlFor="sale-date" className="text-[#46526A]">Date of sale</label>
+                                <input id="sale-date" type="date" value={transactionDate || todayDate} max={todayDate} onChange={(e) => setTransactionDate(e.target.value === todayDate ? '' : e.target.value)} className={inlineField} />
                             </div>
 
-                            <div className="space-y-1.5">
-                                <label className="text-xs font-bold text-gray-700 uppercase tracking-wider">
-                                    How many new pieces did you buy?
-                                </label>
-                                <input
-                                    type="number"
-                                    min="1"
-                                    required
-                                    autoFocus
-                                    placeholder="e.g. 20, 50, 100"
-                                    value={restockQuantity}
-                                    onChange={(e) => setRestockQuantity(e.target.value === '' ? '' : Number(e.target.value))}
-                                    className="w-full px-3.5 py-2.5 bg-white border border-gray-200 rounded-xl text-sm font-semibold text-gray-900 focus:border-indigo-500 outline-none"
+                            <dl className="flex flex-col gap-2 border-t border-[#E1E5EC] pt-4">
+                                <Line label="Customer pays" value={naira(liveTotalAmount)} />
+                                <Line label={`Cost: ${portionWorking}`} value={naira(liveTotalCost)} />
+                                <Line
+                                    strong
+                                    label={hasSalePrice && liveTotalProfit < 0 ? 'Loss' : 'Profit'}
+                                    value={hasSalePrice ? naira(liveTotalProfit) : 'Enter a price'}
+                                    valueClass={!hasSalePrice ? 'text-[#56627A]' : liveTotalProfit < 0 ? 'text-[#A8200D]' : 'text-[#0A6B43]'}
                                 />
-                            </div>
+                            </dl>
+                            <p className={`-mt-2 text-sm ${isOverselling ? 'font-medium text-[#7A4B00]' : 'text-[#56627A]'}`}>
+                                {isOverselling
+                                    ? `This is more than the ${describeStock(activeProduct, activeProduct?.stock)} you have recorded. You can still save it, then correct your stock.`
+                                    : `${describeStock(activeProduct, normalizeStock(stockAfterSale))} left after this sale`}
+                            </p>
 
-                            {Number(restockQuantity) > 0 && (
-                                <div className="p-3 bg-emerald-50/70 rounded-xl border border-emerald-100 text-xs flex justify-between items-center text-emerald-900">
-                                    <span>New Total Stock:</span>
-                                    <span className="font-extrabold text-sm text-emerald-700">
-                                        {(restockProduct.stock ?? 0) + Number(restockQuantity)} pieces
-                                    </span>
-                                </div>
-                            )}
-
-                            <div className="flex justify-end gap-2.5 pt-2">
-                                <button
-                                    type="button"
-                                    onClick={() => { setRestockProduct(null); setRestockQuantity(''); }}
-                                    className="px-4 py-2 text-xs font-semibold text-gray-600 bg-gray-100 hover:bg-gray-200 rounded-xl transition-colors cursor-pointer"
-                                >
-                                    Cancel
-                                </button>
-                                <button
-                                    type="submit"
-                                    disabled={isRestocking || !restockQuantity || Number(restockQuantity) <= 0}
-                                    className="px-5 py-2 text-xs font-bold text-white bg-gray-900 hover:bg-gray-800 disabled:opacity-50 rounded-xl shadow-sm transition-all flex items-center gap-1.5 cursor-pointer"
-                                >
-                                    <PackagePlus className="w-4 h-4 text-emerald-400" />
-                                    <span>{isRestocking ? "Updating Stock..." : "Confirm Restock"}</span>
-                                </button>
-                            </div>
-                        </form>
-                    </div>
-                </div>
-            )}
-
-            {/* EDIT TRANSACTION MODAL */}
-            {editingTransaction && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-gray-900/60 backdrop-blur-xs">
-                    <div className="bg-white rounded-3xl shadow-2xl border border-gray-100 max-w-lg w-full p-6 space-y-4 max-h-[90vh] overflow-y-auto">
-                        <div className="flex items-center justify-between border-b border-gray-100 pb-3">
-                            <div className="flex items-center gap-2.5">
-                                <div className="p-2 bg-indigo-50 text-indigo-600 rounded-xl">
-                                    <Pencil className="w-5 h-5" />
-                                </div>
-                                <div>
-                                    <h3 className="text-lg font-bold text-gray-900">Edit Transaction Record</h3>
-                                    <p className="text-xs text-gray-500">Update sale details, portion, prices, or date</p>
-                                </div>
-                            </div>
-                            <button
-                                onClick={() => setEditingTransaction(null)}
-                                className="p-1.5 text-gray-400 hover:text-gray-700 rounded-full hover:bg-gray-100 cursor-pointer"
-                            >
-                                <X className="w-5 h-5" />
+                            <button type="submit" disabled={isSubmitting} className={`${primaryButton} min-h-13 w-full text-base`}>
+                                {isSubmitting ? 'Recording…' : 'Record sale'}
                             </button>
+                        </form>
+                    )}
+                </section>
+
+                <div className="order-3 flex min-w-0 flex-col gap-6">
+
+                    {/* Sales */}
+                    <section id="sales" aria-labelledby="sales-heading" className={panel}>
+                        <div className="flex min-h-11 items-center justify-between gap-3">
+                            <h2 id="sales-heading" className="text-lg font-semibold tracking-tight">Sales</h2>
+                            {filteredTransactions.length > 6 && (
+                                <button type="button" onClick={() => setShowAllSales(!showAllSales)} className={textButton}>
+                                    {showAllSales ? 'Show fewer' : `See all ${filteredTransactions.length}`}
+                                </button>
+                            )}
                         </div>
 
-                        <form onSubmit={handleUpdateTransaction} className="space-y-4">
-                            {/* 1. Product Selection */}
-                            <div className="space-y-1.5">
-                                <label className="text-xs font-bold text-gray-700 uppercase tracking-wider">Product</label>
-                                <select
-                                    value={editTxProductId}
-                                    onChange={(e) => handleEditTxProductChange(e.target.value)}
-                                    className="w-full px-3.5 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm font-semibold text-gray-900 focus:bg-white focus:border-indigo-500 outline-none cursor-pointer"
-                                >
-                                    {products.map(p => (
-                                        <option key={p.id} value={p.id}>
-                                            {p.name} ({p.stock ?? 0} pcs in stock)
-                                        </option>
+                        {filteredTransactions.length === 0 ? (
+                            <div className="pb-4 text-[#46526A]">
+                                <p>{allTimeSalesCount === 0 ? 'No sales yet. The first one you record will show here.' : dateFilterType === 'today' ? 'No sales recorded today yet.' : 'No sales in this period.'}</p>
+                                {allTimeSalesCount > 0 && <button type="button" onClick={() => setDateFilterType('all')} className={textButton}>Show all sales</button>}
+                            </div>
+                        ) : (
+                            <table className="w-full border-separate border-spacing-0">
+                                <thead>
+                                    <tr className="text-[#56627A]">
+                                        <th scope="col" className="py-2 text-left font-normal">Sold</th>
+                                        <th scope="col" className="hidden py-2 pl-3 text-left font-normal sm:table-cell">When</th>
+                                        <th scope="col" className="py-2 pl-3 text-right font-normal">Customer paid</th>
+                                        <th scope="col" className="py-2 pl-3 text-right font-normal">Profit</th>
+                                        <th scope="col" className="py-2"><span className="sr-only">Change</span></th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {visibleSales.map(tx => (
+                                        <tr key={tx.id} className="*:border-t *:border-[#E6E9EF]">
+                                            <th scope="row" className="py-2 text-left font-medium">
+                                                {describeSale(tx.items)}
+                                                <span className="block text-sm font-normal text-[#56627A] sm:hidden">{describeWhen(tx.date)}</span>
+                                            </th>
+                                            <td className="hidden whitespace-nowrap py-2 pl-3 text-[#56627A] sm:table-cell">{describeWhen(tx.date)}</td>
+                                            <td className="py-2 pl-3 text-right">{naira(tx.totalAmount)}</td>
+                                            <td className={`py-2 pl-3 text-right ${tx.totalProfit < 0 ? 'text-[#A8200D]' : 'text-[#0A6B43]'}`}>{naira(tx.totalProfit)}</td>
+                                            <td className="py-0 pl-2 text-right">
+                                                <button type="button" onClick={() => handleOpenEditTransaction(tx)} aria-label={`Edit sale: ${describeSale(tx.items)}`} className={textButton}>Edit</button>
+                                            </td>
+                                        </tr>
                                     ))}
-                                </select>
-                            </div>
+                                </tbody>
+                            </table>
+                        )}
 
-                            {/* 2. Portion / Unit Sold */}
-                            <div className="space-y-1.5">
-                                <div className="flex items-center justify-between">
-                                    <label className="text-xs font-bold text-gray-700 uppercase tracking-wider">Unit / Portion Sold</label>
-                                    {activeEditVariant && (
-                                        <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-full border border-indigo-100">
-                                            {activeEditVariant.unit_name} ({getUnitPortionLabel(activeEditVariant.unit_name)})
-                                        </span>
-                                    )}
-                                </div>
-                                <select
-                                    value={editTxVariantId}
-                                    onChange={(e) => handleEditTxVariantChange(e.target.value)}
-                                    disabled={!activeEditProduct || !activeEditProduct.variants || activeEditProduct.variants.length === 0}
-                                    className="w-full px-3.5 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm font-semibold text-gray-900 focus:bg-white focus:border-indigo-500 outline-none cursor-pointer"
-                                >
-                                    {activeEditProduct?.variants?.map(v => (
-                                        <option key={v.id} value={v.id}>
-                                            {v.unit_name}
-                                        </option>
+                        {productsSold.length > 1 && (
+                            <details className="border-t border-[#E6E9EF]">
+                                <summary className="min-h-11 cursor-pointer py-2.5 font-medium text-[#3730A3]">Sales and profit by product</summary>
+                                <ul className="pb-3">
+                                    {productsSold.map(item => (
+                                        <li key={item.name} className="flex flex-wrap justify-between gap-x-4 border-t border-[#E6E9EF] py-2.5">
+                                            <span className="font-medium">{item.name}</span>
+                                            <span>{naira(item.revenue)} <span className={item.profit < 0 ? 'text-[#A8200D]' : 'text-[#0A6B43]'}>({naira(item.profit)} {item.profit < 0 ? 'loss' : 'profit'})</span></span>
+                                        </li>
                                     ))}
-                                </select>
-                            </div>
+                                </ul>
+                            </details>
+                        )}
+                    </section>
 
-                            {/* 3. Cost Price & Selling Price */}
-                            <div className="grid grid-cols-2 gap-3">
-                                <div className="space-y-1">
-                                    <div className="flex items-center justify-between">
-                                        <label className="text-xs font-bold text-gray-700 uppercase tracking-wider">Cost Price (₦)</label>
-                                        <span className="text-[10px] text-emerald-700 font-bold bg-emerald-50 px-1 rounded border border-emerald-100">
-                                            Auto-Divided
-                                        </span>
-                                    </div>
-                                    <input
-                                        type="number"
-                                        min="0"
-                                        placeholder="₦0"
-                                        value={editTxCostPrice}
-                                        onChange={(e) => setEditTxCostPrice(e.target.value === '' ? '' : Number(e.target.value))}
-                                        className="w-full px-3.5 py-2 bg-emerald-50/40 border border-emerald-200 rounded-xl text-sm font-bold text-emerald-950 focus:bg-white focus:border-emerald-500 outline-none"
-                                    />
-                                    <span className="text-[10px] text-gray-400 block truncate">
-                                        {activeEditProduct?.cost_price ? `Full unit cost: ₦${activeEditProduct.cost_price.toLocaleString()}` : ''}
-                                    </span>
-                                </div>
+                    {/* Stock */}
+                    <section id="stock" aria-labelledby="stock-heading" className={panel}>
+                        <div className="flex min-h-11 items-center justify-between gap-3">
+                            <h2 id="stock-heading" className="text-lg font-semibold tracking-tight">Stock</h2>
+                            <button type="button" onClick={handleOpenCreateModal} className={secondaryButton}><Plus className="h-4 w-4" aria-hidden="true" />Add product</button>
+                        </div>
 
-                                <div className="space-y-1">
-                                    <div className="flex items-center justify-between">
-                                        <label className="text-xs font-bold text-gray-700 uppercase tracking-wider">Selling Price (₦)</label>
-                                        <span className="text-[10px] text-indigo-700 font-bold bg-indigo-50 px-1 rounded border border-indigo-100">
-                                            Per Unit
-                                        </span>
-                                    </div>
-                                    <input
-                                        type="number"
-                                        min="0"
-                                        required
-                                        placeholder="₦0"
-                                        value={editTxSellingPrice}
-                                        onChange={(e) => setEditTxSellingPrice(e.target.value === '' ? '' : Number(e.target.value))}
-                                        className="w-full px-3.5 py-2 bg-white border border-gray-300 rounded-xl text-sm font-bold text-gray-900 focus:border-indigo-500 outline-none ring-2 ring-indigo-50/60"
-                                    />
-                                    <span className="text-[10px] text-gray-400 block truncate">
-                                        Unit selling price
-                                    </span>
-                                </div>
-                            </div>
-
-                            {/* 4. Quantity Sold & Date */}
-                            <div className="grid grid-cols-2 gap-3">
-                                <div className="space-y-1">
-                                    <label className="text-xs font-bold text-gray-700 uppercase tracking-wider">Quantity Sold</label>
-                                    <input
-                                        type="number"
-                                        min="1"
-                                        required
-                                        value={editTxQuantity}
-                                        onChange={(e) => setEditTxQuantity(e.target.value === '' ? '' : Number(e.target.value))}
-                                        className="w-full px-3.5 py-2 bg-white border border-gray-200 rounded-xl text-sm font-semibold text-gray-900 focus:border-indigo-500 outline-none"
-                                    />
-                                </div>
-
-                                <div className="space-y-1">
-                                    <label className="text-xs font-bold text-gray-700 uppercase tracking-wider">Date of Sale</label>
-                                    <input
-                                        type="date"
-                                        required
-                                        value={editTxDate}
-                                        onChange={(e) => setEditTxDate(e.target.value)}
-                                        className="w-full px-3.5 py-2 bg-white border border-gray-200 rounded-xl text-xs font-semibold text-gray-900 focus:border-indigo-500 outline-none"
-                                    />
-                                </div>
-                            </div>
-
-                            {/* 5. Live Calculation Preview */}
-                            <div className="p-3.5 bg-gradient-to-br from-indigo-50/70 to-emerald-50/70 rounded-2xl border border-indigo-100 space-y-2">
-                                <div className="flex items-center justify-between text-xs font-bold text-gray-800">
-                                    <span>Updated Financial Summary:</span>
-                                    <span className="text-[10px] text-emerald-700 font-bold bg-white px-2 py-0.5 rounded-full border border-emerald-100">
-                                        Live Calculation
-                                    </span>
-                                </div>
-                                <div className="grid grid-cols-3 gap-2 text-center text-xs">
-                                    <div className="bg-white p-2 rounded-xl border border-gray-100 shadow-2xs">
-                                        <span className="text-gray-400 block text-[10px] font-medium">Total Sale</span>
-                                        <span className="font-extrabold text-gray-900 text-xs">₦{editLiveTotalAmount.toLocaleString(undefined, { minimumFractionDigits: 2 })}</span>
-                                    </div>
-                                    <div className="bg-white p-2 rounded-xl border border-gray-100 shadow-2xs">
-                                        <span className="text-gray-400 block text-[10px] font-medium">Total Cost</span>
-                                        <span className="font-extrabold text-gray-600 text-xs">₦{editLiveTotalCost.toLocaleString(undefined, { minimumFractionDigits: 2 })}</span>
-                                    </div>
-                                    <div className="bg-white p-2 rounded-xl border border-emerald-200 shadow-2xs">
-                                        <span className="text-emerald-600 block text-[10px] font-bold">Net Profit</span>
-                                        <span className="font-extrabold text-emerald-700 text-xs">₦{editLiveTotalProfit.toLocaleString(undefined, { minimumFractionDigits: 2 })}</span>
-                                    </div>
-                                </div>
-                            </div>
-
-                            {/* Modal Buttons */}
-                            <div className="flex justify-end gap-2.5 pt-2 border-t border-gray-100">
-                                <button
-                                    type="button"
-                                    onClick={() => setEditingTransaction(null)}
-                                    className="px-4 py-2.5 text-xs font-semibold text-gray-600 bg-gray-100 hover:bg-gray-200 rounded-xl transition-colors cursor-pointer"
-                                >
-                                    Cancel
-                                </button>
-                                <button
-                                    type="submit"
-                                    disabled={isSavingTx}
-                                    className="px-5 py-2.5 text-xs font-bold text-white bg-gray-900 hover:bg-gray-800 disabled:opacity-50 rounded-xl shadow-sm transition-all flex items-center gap-1.5 cursor-pointer"
-                                >
-                                    <Pencil className="w-3.5 h-3.5 text-emerald-400" />
-                                    <span>{isSavingTx ? "Saving..." : "Save Transaction Changes"}</span>
-                                </button>
-                            </div>
-                        </form>
-                    </div>
+                        {products.length === 0 ? (
+                            <p className="py-3 text-[#46526A]">Your products and how many you have left will show here.</p>
+                        ) : (
+                            <table className="mt-1 w-full border-separate border-spacing-0">
+                                <thead>
+                                    <tr className="text-[#56627A]">
+                                        <th scope="col" className="py-2 text-left font-normal">Product</th>
+                                        <th scope="col" className="hidden py-2 pl-3 text-left font-normal sm:table-cell">Cost of one</th>
+                                        <th scope="col" className="py-2 pl-3 text-left font-normal">Left</th>
+                                        <th scope="col" className="py-2"><span className="sr-only">Change</span></th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {products.map(p => {
+                                        const stockQty = Number(p.stock) || 0
+                                        return (
+                                            <tr key={p.id} className="*:border-t *:border-[#E6E9EF]">
+                                                <th scope="row" className="py-1.5 text-left font-medium">
+                                                    {p.name}
+                                                    <span className="block text-sm font-normal text-[#56627A] sm:hidden">{naira(p.cost_price || 0)} each</span>
+                                                </th>
+                                                <td className="hidden py-1.5 pl-3 text-[#56627A] sm:table-cell">{naira(p.cost_price || 0)}</td>
+                                                <td className="py-1.5 pl-3">
+                                                    <span className="flex flex-wrap items-center gap-x-2.5">
+                                                        {describeStock(p, stockQty)}
+                                                        {stockQty <= 5 && <span className="rounded-md bg-[#FDF0D5] px-2 py-0.5 text-sm font-medium text-[#7A4B00]">{stockQty <= 0 ? 'Finished' : 'Low'}</span>}
+                                                    </span>
+                                                </td>
+                                                <td className="whitespace-nowrap py-1.5 pl-2 text-right">
+                                                    <button type="button" onClick={() => handleOpenRestockModal(p)} aria-label={`Restock ${p.name}`} className={textButton}>Restock</button>
+                                                    <button type="button" onClick={() => handleOpenEditModal(p)} aria-label={`Edit ${p.name}`} className={`${textButton} ml-3`}>Edit</button>
+                                                </td>
+                                            </tr>
+                                        )
+                                    })}
+                                </tbody>
+                            </table>
+                        )}
+                    </section>
                 </div>
+            </div>
+
+            {/* Add or edit a product */}
+            {isProductModalOpen && (
+                <Dialog title={editingProduct ? `Edit ${editingProduct.name}` : 'Add a product'} error={dialogError} onClose={closeProductDialog}>
+                    <form onSubmit={handleSaveProduct} className="flex flex-col gap-5">
+                        <div className="flex flex-col gap-1.5">
+                            <label htmlFor="product-name" className="font-medium">Product name</label>
+                            <input id="product-name" type="text" required placeholder="Rice" value={newProductName} onChange={(e) => setNewProductName(e.target.value)} className={field} />
+                        </div>
+                        <div className="grid gap-5 sm:grid-cols-2 sm:gap-3">
+                            <div className="flex flex-col gap-1.5">
+                                <label htmlFor="product-cost" className="font-medium">What one full {newProductUnit} cost you (₦)</label>
+                                <input id="product-cost" type="number" inputMode="decimal" min="0" step="any" required placeholder="80000" value={newCostPrice} onChange={(e) => setNewCostPrice(e.target.value === '' ? '' : Number(e.target.value))} className={field} />
+                            </div>
+                            <div className="flex flex-col gap-1.5 sm:justify-end">
+                                <label htmlFor="product-stock" className="font-medium">How many you have now</label>
+                                <input id="product-stock" type="number" inputMode="decimal" min="0" step="any" required placeholder="50" value={newStock} onChange={(e) => setNewStock(e.target.value === '' ? '' : Number(e.target.value))} className={field} />
+                            </div>
+                        </div>
+
+                        <fieldset>
+                            <legend className="font-medium">How do you sell it?</legend>
+                            <div className="mt-1.5 flex flex-wrap gap-2">
+                                <button type="button" onClick={() => applyUnitPreset('bags')} className={secondaryButton}>Parts of a bag</button>
+                                <button type="button" onClick={() => applyUnitPreset('weight')} className={secondaryButton}>Kilos</button>
+                                <button type="button" onClick={() => applyUnitPreset('pieces')} className={secondaryButton}>Packs</button>
+                            </div>
+                            <ul className="mt-3 flex flex-col gap-2">
+                                {unitNames.map((unit, idx) => (
+                                    <li key={idx} className="flex items-center gap-2">
+                                        <input type="text" required aria-label={`Portion ${idx + 1}`} placeholder="1/2 Bag" value={unit} onChange={(e) => updateUnitName(idx, e.target.value)} className={field} />
+                                        <span className="w-28 shrink-0 text-right text-[#46526A]">{Number(newCostPrice) > 0 && unit.trim() ? naira(Math.round(Number(newCostPrice) * getUnitMultiplier(unit) * 100) / 100) : ''}</span>
+                                        <button type="button" onClick={() => removeUnitRow(idx)} aria-label={`Remove ${unit || `portion ${idx + 1}`}`} className={iconButton}><Trash2 className="h-4 w-4" /></button>
+                                    </li>
+                                ))}
+                            </ul>
+                            <div className="flex flex-wrap items-center justify-between gap-x-4">
+                                <button type="button" onClick={addUnitRow} className={textButton}>Add another portion</button>
+                                {Number(newCostPrice) > 0 && <span className="text-sm text-[#56627A]">The amount beside each portion is what it costs you.</span>}
+                            </div>
+                        </fieldset>
+
+                        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E1E5EC] pt-4">
+                            {editingProduct ? (
+                                <button type="button" onClick={() => { const prod = editingProduct; closeProductDialog(); handleDeleteProduct(prod.id, prod.name) }} className={dangerButton}>Delete product</button>
+                            ) : <span />}
+                            <div className="flex gap-2">
+                                <button type="button" onClick={closeProductDialog} className={secondaryButton}>Cancel</button>
+                                <button type="submit" disabled={isSavingProduct} className={primaryButton}>{isSavingProduct ? 'Saving…' : editingProduct ? 'Save changes' : 'Add product'}</button>
+                            </div>
+                        </div>
+                    </form>
+                </Dialog>
             )}
 
+            {/* Restock */}
+            {restockProduct && (
+                <Dialog title={`Restock ${restockProduct.name}`} error={dialogError} onClose={closeRestockDialog}>
+                    <form onSubmit={handleQuickRestockSubmit} className="flex flex-col gap-5">
+                        <p className="text-[#46526A]">You have {describeStock(restockProduct, restockProduct.stock)}, at {naira(restockProduct.cost_price || 0)} each.</p>
+                        <div className="flex flex-col gap-1.5">
+                            <label htmlFor="restock-quantity" className="font-medium">How many did you buy?</label>
+                            <input id="restock-quantity" type="number" inputMode="decimal" min="0" step="any" required autoFocus value={restockQuantity} onChange={(e) => setRestockQuantity(e.target.value === '' ? '' : Number(e.target.value))} className={field} />
+                            <span className="min-h-6 text-[#46526A]">{Number(restockQuantity) > 0 && `You will have ${describeStock(restockProduct, (restockProduct.stock ?? 0) + Number(restockQuantity))}.`}</span>
+                        </div>
+                        <div className="flex justify-end gap-2 border-t border-[#E1E5EC] pt-4">
+                            <button type="button" onClick={closeRestockDialog} className={secondaryButton}>Cancel</button>
+                            <button type="submit" disabled={isRestocking} className={primaryButton}>{isRestocking ? 'Saving…' : 'Add to stock'}</button>
+                        </div>
+                    </form>
+                </Dialog>
+            )}
+
+            {/* Edit a sale */}
+            {editingTransaction && (
+                <Dialog title="Edit sale" error={dialogError} onClose={() => setEditingTransaction(null)}>
+                    <form onSubmit={handleUpdateTransaction} className="flex flex-col gap-5">
+                        <div className="grid grid-cols-2 gap-3">
+                            <div className="flex flex-col gap-1.5">
+                                <label htmlFor="edit-product" className="font-medium">Product</label>
+                                <select id="edit-product" value={editTxProductId} onChange={(e) => handleEditTxProductChange(e.target.value)} className={field}>
+                                    {products.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                                </select>
+                            </div>
+                            <div className="flex flex-col gap-1.5">
+                                <label htmlFor="edit-portion" className="font-medium">Portion</label>
+                                <select id="edit-portion" value={editTxVariantId} onChange={(e) => handleEditTxVariantChange(e.target.value)} className={field}>
+                                    {activeEditProduct?.variants?.map(v => <option key={v.id} value={v.id}>{v.unit_name}</option>)}
+                                </select>
+                            </div>
+                            <div className="flex flex-col gap-1.5">
+                                <label htmlFor="edit-cost" className="font-medium">Cost each (₦)</label>
+                                <input id="edit-cost" type="number" inputMode="decimal" min="0" step="any" value={editTxCostPrice} onChange={(e) => setEditTxCostPrice(e.target.value === '' ? '' : Number(e.target.value))} className={field} />
+                            </div>
+                            <div className="flex flex-col gap-1.5">
+                                <label htmlFor="edit-price" className="font-medium">Sold for, each (₦)</label>
+                                <input id="edit-price" type="number" inputMode="decimal" min="0" step="any" required value={editTxSellingPrice} onChange={(e) => setEditTxSellingPrice(e.target.value === '' ? '' : Number(e.target.value))} className={field} />
+                            </div>
+                            <div className="flex flex-col gap-1.5">
+                                <label htmlFor="edit-quantity" className="font-medium">How many?</label>
+                                <input id="edit-quantity" type="number" inputMode="numeric" min="1" required value={editTxQuantity} onChange={(e) => setEditTxQuantity(e.target.value === '' ? '' : Number(e.target.value))} className={field} />
+                            </div>
+                            <div className="flex flex-col gap-1.5">
+                                <label htmlFor="edit-date" className="font-medium">Date of sale</label>
+                                <input id="edit-date" type="date" required max={todayDate} value={editTxDate} onChange={(e) => setEditTxDate(e.target.value)} className={field} />
+                            </div>
+                        </div>
+
+                        <dl className="flex flex-col gap-2 border-t border-[#E1E5EC] pt-4">
+                            <Line label="Customer paid" value={naira(editLiveTotalAmount)} />
+                            <Line label="Cost" value={naira(editLiveTotalCost)} />
+                            <Line strong label={editLiveTotalProfit < 0 ? 'Loss' : 'Profit'} value={naira(editLiveTotalProfit)} valueClass={editLiveTotalProfit < 0 ? 'text-[#A8200D]' : 'text-[#0A6B43]'} />
+                        </dl>
+
+                        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E1E5EC] pt-4">
+                            <button type="button" onClick={() => { const id = editingTransaction.id; setEditingTransaction(null); deleteTransaction(id) }} className={dangerButton}>Delete sale</button>
+                            <div className="flex gap-2">
+                                <button type="button" onClick={() => setEditingTransaction(null)} className={secondaryButton}>Cancel</button>
+                                <button type="submit" disabled={isSavingTx} className={primaryButton}>{isSavingTx ? 'Saving…' : 'Save changes'}</button>
+                            </div>
+                        </div>
+                    </form>
+                </Dialog>
+            )}
+
+            {/* Messages, with undo after a sale */}
+            <div aria-live="polite" className="pointer-events-none fixed inset-x-0 bottom-20 z-[60] flex justify-center px-4 md:bottom-6">
+                {notice && (
+                    <div className={`pointer-events-auto flex min-h-12 w-full max-w-md items-center gap-2 rounded-xl py-1 pl-4 pr-1 text-white shadow-lg ${notice.tone === 'error' ? 'bg-[#A8200D]' : 'bg-[#0F1B33]'}`}>
+                        <span className="grow py-2">{notice.text}</span>
+                        {undoableSale && <button type="button" onClick={handleUndoSale} className="min-h-11 cursor-pointer rounded-lg px-3 font-semibold underline underline-offset-4">Undo</button>}
+                        <button type="button" onClick={() => { setNotice(null); setUndoableSale(null) }} aria-label="Close message" className="flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-lg"><X className="h-5 w-5" /></button>
+                    </div>
+                )}
+            </div>
+        </main>
+    )
+}
+
+// Shared styles
+const panel = 'scroll-mt-20 rounded-xl border border-[#E1E5EC] bg-white px-4 pb-2 pt-3 sm:px-6 sm:pt-4'
+const inlineField = 'h-12 min-w-0 rounded-lg border border-[#C9D0DC] bg-white px-3 text-base text-[#0F1B33] placeholder:text-[#6B768C]'
+const field = `${inlineField} w-full`
+const button = 'inline-flex min-h-11 cursor-pointer items-center justify-center gap-2 rounded-lg px-4 font-medium transition-colors disabled:cursor-wait disabled:opacity-60'
+const primaryButton = `${button} bg-[#3730A3] font-semibold text-white hover:bg-[#2E2888]`
+const secondaryButton = `${button} border border-[#C9D0DC] bg-white hover:border-[#3730A3]`
+const dangerButton = `${button} -ml-3 px-3 text-[#A8200D] hover:bg-[#FCEDEA]`
+const textButton = 'min-h-11 cursor-pointer font-medium text-[#3730A3] hover:underline'
+const iconButton = 'flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[#46526A] hover:bg-[#EEF0FB]'
+
+function Total({ label, value, note, valueClass = '' }: { label: string; value: string; note?: string; valueClass?: string }) {
+    return (
+        <div className="bg-white px-4 py-3 sm:px-5 sm:py-4">
+            <div className="text-[#56627A]">{label}</div>
+            <div className={`text-xl font-semibold tracking-tight sm:text-2xl ${valueClass}`}>{value}</div>
+            {note && <div className="text-sm text-[#56627A]">{note}</div>}
         </div>
+    )
+}
+
+// One line of working, like a receipt: label ........ amount
+function Line({ label, value, valueClass = '', strong = false }: { label: string; value: string; valueClass?: string; strong?: boolean }) {
+    return (
+        <div className={`flex items-baseline gap-2 ${strong ? 'text-lg font-semibold' : ''}`}>
+            <dt className={strong ? '' : 'text-[#46526A]'}>{label}</dt>
+            <span aria-hidden="true" className="min-w-4 grow border-b border-dotted border-[#A9B3C4]" />
+            <dd className={valueClass}>{value}</dd>
+        </div>
+    )
+}
+
+function Dialog({ title, error, onClose, children }: { title: string; error?: string; onClose: () => void; children: ReactNode }) {
+    const ref = useRef<HTMLDialogElement>(null)
+
+    // The browser's own dialog keeps keyboard focus inside and closes with Escape
+    useEffect(() => {
+        const dialog = ref.current
+        if (dialog && !dialog.open) dialog.showModal()
+    }, [])
+
+    return (
+        <dialog ref={ref} onCancel={(e) => { e.preventDefault(); onClose() }} aria-label={title} className="m-auto max-h-[92dvh] w-[calc(100%-1.5rem)] max-w-lg overflow-y-auto rounded-xl bg-white p-4 text-[#0F1B33] backdrop:bg-[#0F1B33]/50 sm:p-6">
+            <div className="mb-4 flex items-center justify-between gap-3">
+                <h2 className="text-xl font-semibold tracking-tight">{title}</h2>
+                <button type="button" onClick={onClose} aria-label="Close" className={`${iconButton} -mr-2`}><X className="h-5 w-5" /></button>
+            </div>
+            {error && <p role="alert" className="mb-4 rounded-lg bg-[#FCEDEA] px-4 py-3 text-[#8A1A0A]">{error}</p>}
+            {children}
+        </dialog>
     )
 }
